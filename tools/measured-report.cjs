@@ -355,6 +355,8 @@ function normalize(bundle) {
         assert.equal(component.digest, hash(fs.readFileSync(path.join(dir, 'component.wasm'))), 'published component digest mismatch');
       }
     }
+    // Before publication, identify the planned artifact without execution/lane/retry identity.
+    const artifact = component?.digest || `unbuilt:${hash(json([entry.artifactRole, entry.source, entry.runner.component]))}`;
     const runStart = fs.existsSync(path.join(dir, 'run-start.json')) ? read(path.join(dir, 'run-start.json')) : null;
     if (runStart) {
       assert.equal(runStart.identity, identity, 'cross-execution start');
@@ -465,7 +467,7 @@ function normalize(bundle) {
       const flaky = outcome === 'pass' && history.some(attempt => attempt.outcome !== 'pass');
       if (history.length) assert(component || outcome === 'blocked' || outcome === 'not-run', 'guest attempt without component identity');
       const coverage = entry.behaviorCases.includes(item.id) ? 'behavior' : item.coverage;
-      return { ...item, coverage, key: [component?.digest || 'unbuilt', entry.consumer, entry.profile, item.id], outcome, reason, flaky,
+      return { ...item, coverage, key: [artifact, entry.consumer, entry.profile, item.id], outcome, reason, flaky,
         qualified: outcome === 'pass' && !flaky && entry.behaviorCases.includes(item.id) && sealed && !!runFinish, attempts: history };
     });
     const raw = files(dir).filter(file => path.dirname(file) === dir && /^(ctrf.*\.json|(?:harness|discovery)-(?:stdout|stderr)\.txt)$/.test(path.basename(file)))

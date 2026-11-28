@@ -144,6 +144,30 @@ test('selected lanes reject overlapping case keys without collapsing distinct pr
   }
 });
 
+test('unbuilt artifacts retain separate incomplete inventories without duplicating the same planned artifact', t => {
+  for (const variant of ['role', 'source', 'features', 'same']) {
+    const bundle = root(t);
+    const left = entry('left', 'installed', ['shared', 'left-only']);
+    const right = entry('right', 'installed', ['shared']); right.lane = 'another-lane';
+    if (variant === 'role') right.artifactRole = 'baseline';
+    if (variant === 'source') right.source.revision = 'b'.repeat(40);
+    if (variant === 'features') right.runner.component = 'full-no-logging-golem-typescript';
+    setup(bundle, [left, right]);
+    if (variant === 'same') {
+      assert.throws(() => assemble(bundle), /overlapping selected case key/);
+    } else {
+      const report = assemble(bundle); verify(bundle);
+      assert.equal(report.complete, false);
+      assert.equal(report.totals.selected, 3);
+      assert.equal(report.totals['not-run'], 3);
+      assert.equal(report.totals.attempts, 0);
+      assert.equal(report.totals.properlyImplemented, 0);
+      assert.notDeepEqual(report.executions[0].cases.find(item => item.id === 'shared').key,
+        report.executions[1].cases.find(item => item.id === 'shared').key);
+    }
+  }
+});
+
 test('a selected missing workflow rerun never borrows earlier green cases', t => {
   const bundle = root(t);
   const old = entry('old', 'bundled', ['same']); const latest = entry('latest', 'bundled', ['same']);
