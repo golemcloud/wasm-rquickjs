@@ -2108,7 +2108,7 @@ dependencies = [
 [[package]]
 name = "rquickjs"
 version = "0.14.0"
-source = "git+https://github.com/golemcloud/rquickjs?branch=v0.14.0-patched#c8e7d557a5bb1e65dc68c10af563e5cc9939c2eb"
+source = "git+https://github.com/golemcloud/rquickjs?branch=v0.14.0-patched#4e96e84461f22bd68b00f3ca9a892f443dd38f58"
 dependencies = [
  "rquickjs-core",
  "rquickjs-macro",
@@ -2196,7 +2196,7 @@ dependencies = [
 [[package]]
 name = "rquickjs-core"
 version = "0.14.0"
-source = "git+https://github.com/golemcloud/rquickjs?branch=v0.14.0-patched#c8e7d557a5bb1e65dc68c10af563e5cc9939c2eb"
+source = "git+https://github.com/golemcloud/rquickjs?branch=v0.14.0-patched#4e96e84461f22bd68b00f3ca9a892f443dd38f58"
 dependencies = [
  "async-lock",
  "hashbrown 0.17.1",
@@ -2207,7 +2207,7 @@ dependencies = [
 [[package]]
 name = "rquickjs-macro"
 version = "0.14.0"
-source = "git+https://github.com/golemcloud/rquickjs?branch=v0.14.0-patched#c8e7d557a5bb1e65dc68c10af563e5cc9939c2eb"
+source = "git+https://github.com/golemcloud/rquickjs?branch=v0.14.0-patched#4e96e84461f22bd68b00f3ca9a892f443dd38f58"
 dependencies = [
  "convert_case",
  "indexmap",
@@ -2221,7 +2221,7 @@ dependencies = [
 [[package]]
 name = "rquickjs-sys"
 version = "0.14.0"
-source = "git+https://github.com/golemcloud/rquickjs?branch=v0.14.0-patched#c8e7d557a5bb1e65dc68c10af563e5cc9939c2eb"
+source = "git+https://github.com/golemcloud/rquickjs?branch=v0.14.0-patched#4e96e84461f22bd68b00f3ca9a892f443dd38f58"
 dependencies = [
  "bindgen",
  "cc",
