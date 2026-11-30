@@ -28,6 +28,7 @@ declare module 'module-resolution' {
   export function testCjsLoaderRealpathCache(): boolean;
   export function testSyncBuiltinEsmExports(): boolean;
   export function testBuiltinFirstImport(specifier: string): boolean;
+  export function testBuiltinRequireFirst(specifier: string): boolean;
   export function testBuiltinDiscovery(testCase: number): boolean;
   export function testEsmResolutionErrorUrls(): boolean;
   export function testCjsDirectNamedExports(): boolean;
