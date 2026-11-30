@@ -33,7 +33,7 @@ impl BuiltinSourceLoader {
             name.to_string(),
             BuiltinSource::Facade {
                 name,
-                exports: FacadeExports::for_source(exports_source),
+                exports: FacadeExports::for_source(name, exports_source),
             },
         );
         self
@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn unused_facades_are_not_generated() {
+    fn unused_facades_do_not_require_implementations() {
         let runtime = Runtime::new().unwrap();
         let context = Context::full(&runtime).unwrap();
         context.with(|ctx| {
@@ -191,12 +191,18 @@ mod tests {
                 "export const value = 42; export default { value };",
             )
             .unwrap();
-            // An unresolved star export panics if facade generation is attempted.
             let mut loader = BuiltinSourceLoader::default()
-                .with_facade("unused", "export * from 'unresolved';")
+                .with_facade("unused", "export default {};")
                 .with_facade("used", "export const value = 42; export default { value };");
             loader.load(&ctx, "used", None).unwrap();
             assert!(loader.load(&ctx, "used", None).unwrap_err().is_loading());
+            assert!(
+                loader
+                    .load(&ctx, "unused", None)
+                    .unwrap_err()
+                    .is_exception()
+            );
+            let _exception = ctx.catch();
         });
     }
 }

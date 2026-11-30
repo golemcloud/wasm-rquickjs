@@ -141,17 +141,16 @@ pub(super) struct FacadeExports {
 }
 
 impl FacadeExports {
-    pub(super) fn for_source(source: &'static str) -> Arc<Self> {
+    pub(super) fn for_source(name: &str, source: &'static str) -> Arc<Self> {
         type ExportsBySource = HashMap<(usize, usize), Arc<FacadeExports>>;
         static EXPORTS: LazyLock<Mutex<ExportsBySource>> =
             LazyLock::new(|| Mutex::new(HashMap::new()));
         // Static sources never move or expire. Identity avoids hashing the full
         // JavaScript source again when a fresh execution job registers builtins.
         let key = (source.as_ptr() as usize, source.len());
-        let mut exports = EXPORTS
+        let exports = EXPORTS
             .lock()
-            .expect("builtin export metadata cache poisoned");
-        exports
+            .expect("builtin export metadata cache poisoned")
             .entry(key)
             .or_insert_with(|| {
                 Arc::new(Self {
@@ -159,15 +158,16 @@ impl FacadeExports {
                     has_star_reexport: has_static_esm_star_reexport(source),
                 })
             })
-            .clone()
+            .clone();
+        assert!(
+            !exports.has_star_reexport,
+            "syncable builtin {name} uses an unresolved export *; pass its concrete implementation as exports_source"
+        );
+        exports
     }
 }
 
 pub(super) fn facade_source(name: &str, implementation: &str, exports: &FacadeExports) -> Vec<u8> {
-    assert!(
-        !exports.has_star_reexport,
-        "syncable builtin {name} uses an unresolved export *; pass its concrete implementation as exports_source"
-    );
     let export_names = &exports.names;
 
     let mut source = format!(
@@ -302,7 +302,7 @@ mod tests {
         let source = String::from_utf8(facade_source(
             "node:default-only",
             "__implementation",
-            &FacadeExports::for_source("export default {};"),
+            &FacadeExports::for_source("node:default-only", "export default {};"),
         ))
         .unwrap();
         assert!(source.contains("export {\n};"));
@@ -315,6 +315,7 @@ mod tests {
             "node:quoted-export",
             "__implementation",
             &FacadeExports::for_source(
+                "node:quoted-export",
                 "const value = 1; export { value as 'not-an-identifier' }; export default {};",
             ),
         ))
@@ -347,7 +348,10 @@ mod tests {
         let source = String::from_utf8(facade_source(
             "node:sample",
             "__implementation",
-            &FacadeExports::for_source("export const value = 1; export default { value };"),
+            &FacadeExports::for_source(
+                "node:sample",
+                "export const value = 1; export default { value };",
+            ),
         ))
         .unwrap();
 
