@@ -2062,7 +2062,10 @@ There are a few important things to keep in mind when working on the project:
 configuration classification report or run a compatibility campaign. Use the repository toolchain
 and Node 22.14.0 (strictly enforced for installed-package controls); the API suite's independent
 target version is recorded from the vendored `NODE_VERSION`, validated against its configuration
-by the existing harness. Run from the checkout with no concurrent source edits:
+by the existing harness. Run from the checkout with no concurrent source edits. Planning and
+execution refuse non-ignored untracked files: stage new sources first so the tracked patch
+fingerprints them. Ignored build-source edits are not captured by that patch; do not use ignored
+files as build inputs:
 
 ```sh
 node tools/measured-report.cjs plan tmp/measured api-1 api parallel__test_path_basename_js
@@ -2102,7 +2105,8 @@ After inspecting the selected assertions, declare behavior case IDs explicitly, 
 `{"behaviorCases":["ajv/test-01-basic.js"]}` for the bundled smoke. Unknown IDs are rejected.
 Discovery does not mechanically classify import-only checks: reviewers must exclude those from
 behavior declarations. A declaration is audited input, not automatic proof of assertion quality.
-Same-lane/profile reruns are retained but not selected automatically: explicitly select complete
+Disjoint case inventories in the same lane/profile are selected together. Overlapping
+same-lane/profile reruns are retained but not selected automatically: explicitly select complete
 execution IDs with `select <bundle> <id>...`. A missing selected rerun remains incomplete; it never
 borrows earlier green cases. Assembly and verification reject overlapping selected case keys across
 lanes instead of counting them twice or choosing a preferred outcome. Select whole non-overlapping

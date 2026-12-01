@@ -260,7 +260,8 @@ function producer(t, api = false) {
     'crates/wasm-rquickjs/skeleton/Cargo.toml_', 'crates/wasm-rquickjs/skeleton/Cargo.lock',
     'tests/node_modules_apps/config.jsonc', 'tests/node_modules_apps/apps/demo/test.js',
     'tests/node_modules_apps/apps/demo/results.md',
-    'tests/libraries/ajv/test-01-basic.js', 'tests/libraries/ajv/package.json']) write(file, 'fixture');
+    'tests/libraries/ajv/test-01-basic.js', 'tests/libraries/ajv/test-02-references.js',
+    'tests/libraries/ajv/package.json']) write(file, 'fixture');
   write('tools/measured-report.cjs', fs.readFileSync(path.join(__dirname, 'measured-report.cjs')));
   if (api) for (const [file, value] of Object.entries({ 'suite/NODE_VERSION': '26.13.1',
     'suite/parallel/test.js': 'assertions', 'suite/common/helper.mjs': 'original helper',
@@ -274,6 +275,9 @@ if (args.includes('--version')) { console.log(command + (process.env.STUB_VERSIO
 if (command === 'git') {
   if (args[0] === 'rev-parse') console.log('a'.repeat(40));
   else if (args[0] === 'ls-files') {
+    if (args.includes('--others')) {
+      process.stdout.write(process.env.STUB_UNTRACKED_SOURCE || ''); process.exit(0);
+    }
     const prefix = args.at(-1);
     process.stdout.write(${JSON.stringify(trackedFiles)}.filter(file => file.startsWith(prefix)).join('\\0'));
   }
@@ -302,7 +306,7 @@ if (command === 'git') {
   const component = args.at(-1);
   assert(!component.includes('/target/'), 'must execute retained component');
   assert(fs.readFileSync(component,'utf8').startsWith('component:measured_'), 'must publish execution-specific output');
-  console.log(JSON.stringify('PASS: isolated component'));
+  console.log(process.env.STUB_GUEST_OUTPUT || JSON.stringify('PASS: isolated component'));
 }
 `;
   for (const command of ['git', 'bash', 'cargo', 'rustc', 'node', 'npm', 'wasmtime']) {
@@ -313,6 +317,49 @@ if (command === 'git') {
     { cwd: dir, encoding: 'utf8', env: { ...process.env, PATH: path.join(dir, 'bin'), ...env } });
   return { dir, write, call, bundle: path.join(dir, 'bundle') };
 }
+
+test('bundled public runs decode WAVE strings rather than JSON or raw quoted text', t => {
+  const p = producer(t);
+  const outputs = [String.raw`"PASS: it\'s ok"`, String.raw`"PASS: \u{1f680}\t\"quoted\"\\tail"`,
+    String.raw`"FAIL: it\'s not ok"`, String.raw`"PASS: \q"`];
+  for (let i = 0; i < outputs.length; i++) {
+    const id = `wave-${i}`;
+    assert.equal(p.call(['plan', p.bundle, id, 'bundled', 'ajv/test-01-basic.js']).status, 0);
+    const result = p.call(['run', p.bundle, id], { STUB_GUEST_OUTPUT: outputs[i] });
+    assert.equal(result.status, i < 2 ? 0 : 1, result.stderr);
+    if (i === 1) {
+      const finish = read(path.join(p.bundle, `executions/${id}/attempts/bundled/0001/phase-0007-finish.json`));
+      assert.equal(finish.returned, 'PASS: 🚀\t"quoted"\\tail');
+    }
+  }
+});
+
+test('disjoint same-lane fixtures are selected together while overlapping reruns remain explicit', t => {
+  const p = producer(t);
+  for (const [id, fixture] of [['basic', 'test-01-basic.js'], ['references', 'test-02-references.js'], ['rerun', 'test-01-basic.js']]) {
+    assert.equal(p.call(['plan', p.bundle, id, 'bundled', `ajv/${fixture}`]).status, 0);
+    assert.equal(p.call(['run', p.bundle, id]).status, 0);
+  }
+  assert.deepEqual(read(path.join(p.bundle, 'selection.json')), ['basic', 'references']);
+  assert.equal(p.call(['select', p.bundle, 'basic', 'references']).status, 0);
+  const assembled = p.call(['assemble', p.bundle]); assert.equal(assembled.status, 0, assembled.stderr);
+  assert.equal(p.call(['verify', p.bundle]).status, 0);
+  const report = read(path.join(p.bundle, 'report.json'));
+  assert.equal(report.complete, true); assert.equal(report.totals.selected, 2); assert.equal(report.totals.pass, 2);
+  assert.equal(p.call(['select', p.bundle, 'basic', 'rerun']).status, 0);
+  assert.equal(p.call(['assemble', p.bundle]).status, 1, 'overlap must fail even with different built digests');
+});
+
+test('public planning and execution reject untracked build sources', t => {
+  const p = producer(t);
+  assert.equal(p.call(['plan', p.bundle, 'clean', 'bundled', 'ajv/test-01-basic.js']).status, 0);
+  const env = { STUB_UNTRACKED_SOURCE: 'crates/wasm-rquickjs/skeleton/src/extra.rs' };
+  const plan = p.call(['plan', p.bundle, 'dirty', 'bundled', 'ajv/test-01-basic.js'], env);
+  assert.equal(plan.status, 1); assert.match(plan.stderr, /untracked build sources/);
+  const run = p.call(['run', p.bundle, 'clean'], env);
+  assert.equal(run.status, 1); assert.match(run.stderr, /untracked build sources/);
+  assert(!fs.existsSync(path.join(p.bundle, 'executions/clean/run-start.json')));
+});
 
 test('public plan/run isolates bundled outputs, survives old locks, and does not require the API suite', t => {
   const p = producer(t);

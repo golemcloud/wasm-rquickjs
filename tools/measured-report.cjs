@@ -91,7 +91,10 @@ function source() {
   assert.match(revision, /^[0-9a-f]{40}$/);
   const patch = spawnSync('git', ['diff', '--binary', 'HEAD'], { cwd: ROOT });
   assert.equal(patch.status, 0);
-  // Include the producer even before its first commit; never copy arbitrary untracked files.
+  const untracked = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd: ROOT });
+  assert.equal(untracked.status, 0);
+  assert.equal(untracked.stdout.length, 0, 'untracked build sources are not fingerprinted; stage or remove non-ignored untracked files before planning/running');
+  // Bind producer inputs explicitly as well as the checkout's tracked patch.
   const producer = ['tools/measured-report.cjs', 'tests/common/measured.rs', 'tests/common/mod.rs',
     'tests/node_compat.rs', 'tests/runtime/node_modules_apps.rs'].map(file => [file, hash(fs.readFileSync(path.join(ROOT, file)))]);
   return { revision, dirtyPatchSha256: hash(patch.stdout), producerInputs: Object.fromEntries(producer) };
@@ -151,7 +154,16 @@ function execute(dir, name, command, cwd, env, timeoutSeconds = 0, binding = {},
     outcome: result.error?.code === 'ETIMEDOUT' ? 'timeout' : result.status === 0 && !publicationError ? 'pass' : 'fail' };
   if (binding.phase === 'guest' && finish.outcome === 'pass') {
     const last = text(path.join(dir, `${name}-stdout.txt`)).trim().split(/\r?\n/).at(-1);
-    try { finish.returned = JSON.parse(last); } catch { finish.returned = last; }
+    // Wasmtime prints a WAVE string, including apostrophe and braced Unicode escapes, not JSON.
+    try {
+      assert.match(last, /^"(?:[^"\\\x00-\x1f]|\\(?:['"\\tnr]|u\{[0-9a-fA-F]{1,6}\}))*"$/);
+      finish.returned = last.slice(1, -1).replace(/\\(u\{([0-9a-fA-F]{1,6})\}|['"\\tnr])/g, (_, escape, hex) => {
+        if (!hex) return ({ t: '\t', n: '\n', r: '\r' })[escape] ?? escape;
+        const point = parseInt(hex, 16);
+        assert(point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff));
+        return String.fromCodePoint(point);
+      });
+    } catch { finish.returned = null; }
     if (typeof finish.returned !== 'string' || !finish.returned.startsWith('PASS')) {
       finish.outcome = 'fail'; finish.error = 'guest run() did not return PASS';
     }
@@ -222,7 +234,8 @@ function plan(bundle, executionId, profile, filter, metadata = {}) {
   const selection = fs.existsSync(selectionFile) ? read(selectionFile) : [];
   // Reruns stay retained but must be selected explicitly, never picked by outcome.
   if (!existing.executions.some(old => old.id !== entry.id && old.profile === profile && old.lane === entry.lane &&
-    old.artifactRole === entry.artifactRole && old.consumer === entry.consumer)) selection.push(entry.id);
+    old.artifactRole === entry.artifactRole && old.consumer === entry.consumer &&
+    old.cases.some(item => entry.cases.some(current => current.id === item.id)))) selection.push(entry.id);
   save(selectionFile, selection, 'w');
   return entry;
 }
@@ -341,7 +354,10 @@ function normalize(bundle) {
     const identity = hash(json(entry));
     const selected = selection.includes(entry.id);
     const group = json([entry.artifactRole, entry.consumer, entry.profile, entry.lane]);
-    if (selected) { assert(!groups.has(group), 'multiple selected executions for one lane/profile/artifact role'); groups.add(group); }
+    if (selected) for (const item of entry.cases) {
+      const key = json([group, item.id]);
+      assert(!groups.has(key), 'overlapping selected cases for one lane/profile/artifact role'); groups.add(key);
+    }
     const sealed = fs.existsSync(path.join(dir, 'evidence.json'));
     if (sealed) checkDigests(dir, read(path.join(dir, 'evidence.json')), true, ['evidence.json']);
     checkDigests(dir, entry.inputs);
