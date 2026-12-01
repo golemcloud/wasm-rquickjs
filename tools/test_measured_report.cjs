@@ -299,8 +299,10 @@ const root = ${JSON.stringify(dir)};
 if (args.includes('--version')) { console.log(command + (process.env.STUB_VERSION || '-1')); process.exit(0); }
 if (command === 'git') {
   if (args[0] === 'rev-parse') console.log('a'.repeat(40));
-  else if (args[0] === 'check-ignore') process.exit(process.env.STUB_BUNDLE_NOT_IGNORED ? 1 : 0);
-  else if (args[0] === 'ls-files') {
+  else if (args[0] === 'check-ignore') {
+    if (process.env.STUB_IGNORE_ERROR) { console.error('fatal: ignore inspection failed'); process.exit(128); }
+    process.exit(process.env.STUB_BUNDLE_NOT_IGNORED ? 1 : 0);
+  } else if (args[0] === 'ls-files') {
     if (args.includes('--others')) {
       process.stdout.write(process.env.STUB_UNTRACKED_SOURCE || ''); process.exit(0);
     }
@@ -384,12 +386,43 @@ test('public planning rejects non-ignored in-checkout bundles before producing e
   assert.equal(planned.status, 1);
   assert.match(planned.stderr, /bundle must be outside the checkout or git-ignored/);
   assert(!fs.existsSync(p.bundle), 'reject the location before writing evidence');
+  assert.equal(p.call(['plan', p.bundle, 'was-ignored', 'bundled', 'ajv/test-01-basic.js']).status, 0);
+  const run = p.call(['run', p.bundle, 'was-ignored'], { STUB_BUNDLE_NOT_IGNORED: '1' });
+  assert.equal(run.status, 1); assert.match(run.stderr, /bundle must be outside the checkout or git-ignored/);
+  assert(!fs.existsSync(path.join(p.bundle, 'executions/was-ignored/run-start.json')));
   const outside = root(t);
   const external = p.call(['plan', outside, 'external', 'bundled', 'ajv/test-01-basic.js'], { STUB_BUNDLE_NOT_IGNORED: '1' });
   assert.equal(external.status, 0, external.stderr);
   assert.equal(p.call(['run', outside, 'external'], { STUB_BUNDLE_NOT_IGNORED: '1' }).status, 0);
   assert.equal(p.call(['assemble', outside]).status, 0);
   assert.equal(p.call(['verify', outside]).status, 0);
+});
+
+test('public bundle preflight checks physical destinations through symlink ancestors', t => {
+  const p = producer(t), outside = root(t);
+  const alias = path.join(outside, 'checkout'); fs.symlinkSync(p.dir, alias, 'dir');
+  for (const suffix of ['bundle', 'missing/parents/bundle']) {
+    const bundle = path.join(alias, suffix);
+    const result = p.call(['plan', bundle, 'alias', 'bundled', 'ajv/test-01-basic.js'], { STUB_BUNDLE_NOT_IGNORED: '1' });
+    assert.equal(result.status, 1); assert.match(result.stderr, /bundle must be outside the checkout or git-ignored/);
+    assert(!fs.existsSync(path.join(p.dir, suffix)), 'alias must not bypass rejection before writes');
+  }
+  const external = path.join(outside, 'external'); fs.mkdirSync(external);
+  const internalAlias = path.join(p.dir, 'external'); fs.symlinkSync(external, internalAlias, 'dir');
+  const result = p.call(['plan', path.join(internalAlias, 'bundle'), 'external', 'bundled', 'ajv/test-01-basic.js'],
+    { STUB_BUNDLE_NOT_IGNORED: '1' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('public bundle preflight distinguishes Git failures from not-ignored paths', t => {
+  for (const missing of [false, true]) {
+    const p = producer(t);
+    if (missing) fs.unlinkSync(path.join(p.dir, 'bin/git'));
+    const result = p.call(['plan', p.bundle, 'git-error', 'bundled', 'ajv/test-01-basic.js'], { STUB_IGNORE_ERROR: '1' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, missing ? /git check-ignore failed:.*ENOENT/ : /git check-ignore failed:.*fatal: ignore inspection failed/);
+    assert(!fs.existsSync(p.bundle));
+  }
 });
 
 test('public planning and execution reject untracked build sources', t => {

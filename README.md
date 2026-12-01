@@ -2065,8 +2065,10 @@ target version is recorded from the vendored `NODE_VERSION`, validated against i
 by the existing harness. Run from the checkout with no concurrent source edits. Planning and
 execution refuse non-ignored untracked files: stage new sources first so the tracked patch
 fingerprints them. Ignored build-source edits are not captured by that patch; do not use ignored
-files as build inputs. The bundle must be outside the checkout or in a git-ignored directory,
-such as `tmp/measured`; planning rejects unsupported locations before writing evidence:
+files as build inputs. The bundle's physical location (after resolving existing symlink ancestors)
+must be outside the checkout or in a git-ignored directory, such as `tmp/measured`. Planning and
+execution reject unsupported locations before writing evidence; Git inspection failures are
+reported separately from non-ignored paths:
 
 ```sh
 node tools/measured-report.cjs plan tmp/measured api-1 api parallel__test_path_basename_js

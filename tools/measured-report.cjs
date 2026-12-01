@@ -173,9 +173,18 @@ function execute(dir, name, command, cwd, env, timeoutSeconds = 0, binding = {},
 }
 
 function checkBundleLocation(bundle) {
-  const location = path.relative(ROOT, path.resolve(bundle));
+  let ancestor = path.resolve(bundle);
+  const suffix = [];
+  while (!fs.existsSync(ancestor)) {
+    suffix.unshift(path.basename(ancestor));
+    ancestor = path.dirname(ancestor);
+  }
+  const physical = path.join(fs.realpathSync(ancestor), ...suffix);
+  const location = path.relative(fs.realpathSync(ROOT), physical);
   if (location === '..' || location.startsWith(`..${path.sep}`) || path.isAbsolute(location)) return;
-  const ignored = spawnSync('git', ['check-ignore', '--quiet', '--', `${location}${path.sep}`], { cwd: ROOT });
+  const ignored = spawnSync('git', ['check-ignore', '--quiet', '--', `${location || '.'}${path.sep}`], { cwd: ROOT });
+  assert(ignored.status === 0 || ignored.status === 1,
+    `git check-ignore failed: ${ignored.error?.message || ignored.stderr?.toString().trim() || `exit ${ignored.status}`}`);
   assert(location && ignored.status === 0, 'bundle must be outside the checkout or git-ignored (for example tmp/measured)');
 }
 
