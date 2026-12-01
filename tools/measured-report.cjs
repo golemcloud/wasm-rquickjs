@@ -179,8 +179,8 @@ function checkBundleLocation(bundle) {
     suffix.unshift(path.basename(ancestor));
     ancestor = path.dirname(ancestor);
   }
-  const physical = path.join(fs.realpathSync(ancestor), ...suffix);
-  const location = path.relative(fs.realpathSync(ROOT), physical);
+  const physical = path.join(fs.realpathSync.native(ancestor), ...suffix);
+  const location = path.relative(fs.realpathSync.native(ROOT), physical);
   if (location === '..' || location.startsWith(`..${path.sep}`) || path.isAbsolute(location)) return;
   const ignored = spawnSync('git', ['check-ignore', '--quiet', '--', `${location || '.'}${path.sep}`], { cwd: ROOT });
   assert(ignored.status === 0 || ignored.status === 1,

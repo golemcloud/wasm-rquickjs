@@ -301,6 +301,7 @@ if (command === 'git') {
   if (args[0] === 'rev-parse') console.log('a'.repeat(40));
   else if (args[0] === 'check-ignore') {
     if (process.env.STUB_IGNORE_ERROR) { console.error('fatal: ignore inspection failed'); process.exit(128); }
+    if (process.env.STUB_IGNORED_PREFIX) process.exit(args.at(-1).startsWith(process.env.STUB_IGNORED_PREFIX) ? 0 : 1);
     process.exit(process.env.STUB_BUNDLE_NOT_IGNORED ? 1 : 0);
   } else if (args[0] === 'ls-files') {
     if (args.includes('--others')) {
@@ -412,6 +413,35 @@ test('public bundle preflight checks physical destinations through symlink ances
   const result = p.call(['plan', path.join(internalAlias, 'bundle'), 'external', 'bundled', 'ajv/test-01-basic.js'],
     { STUB_BUNDLE_NOT_IGNORED: '1' });
   assert.equal(result.status, 0, result.stderr);
+
+  fs.mkdirSync(path.join(p.dir, 'src')); fs.mkdirSync(path.join(p.dir, 'tmp'));
+  fs.symlinkSync(path.join(p.dir, 'src'), path.join(p.dir, 'tmp/link'), 'dir');
+  const env = { STUB_IGNORED_PREFIX: `tmp${path.sep}` }, bundle = path.join(p.dir, 'tmp/link/bundle');
+  const rejected = p.call(['plan', bundle, 'reverse', 'bundled', 'ajv/test-01-basic.js'], env);
+  assert.equal(rejected.status, 1); assert.match(rejected.stderr, /bundle must be outside the checkout or git-ignored/);
+  assert(!fs.existsSync(path.join(p.dir, 'src/bundle')), 'ignored logical parent must not exempt physical destination');
+  assert.equal(p.call(['plan', path.join(p.dir, 'src/bundle'), 'reverse', 'bundled', 'ajv/test-01-basic.js']).status, 0);
+  const run = p.call(['run', bundle, 'reverse'], env);
+  assert.equal(run.status, 1); assert.match(run.stderr, /bundle must be outside the checkout or git-ignored/);
+  assert(!fs.existsSync(path.join(p.dir, 'src/bundle/executions/reverse/run-start.json')));
+  const ignored = p.call(['plan', path.join(p.dir, 'tmp/ignored'), 'ignored', 'bundled', 'ajv/test-01-basic.js'], env);
+  assert.equal(ignored.status, 0, ignored.stderr);
+});
+
+test('public bundle preflight rejects alternate-case checkout aliases before writes', t => {
+  const p = producer(t);
+  const alias = path.join(path.dirname(p.dir), path.basename(p.dir).toUpperCase());
+  if (!fs.existsSync(alias)) { t.skip('requires a case-insensitive filesystem'); return; }
+  const env = { STUB_BUNDLE_NOT_IGNORED: '1' };
+  for (const checkout of [p.dir, alias]) for (const suffix of ['bundle', 'missing/parents/bundle']) {
+    const result = p.call(['plan', path.join(checkout, suffix), 'case-alias', 'bundled', 'ajv/test-01-basic.js'], env);
+    assert.equal(result.status, 1); assert.match(result.stderr, /bundle must be outside the checkout or git-ignored/);
+    assert(!fs.existsSync(path.join(p.dir, suffix)), 'case alias must reject before creating evidence');
+  }
+  assert.equal(p.call(['plan', p.bundle, 'was-ignored', 'bundled', 'ajv/test-01-basic.js']).status, 0);
+  const run = p.call(['run', path.join(alias, 'bundle'), 'was-ignored'], env);
+  assert.equal(run.status, 1); assert.match(run.stderr, /bundle must be outside the checkout or git-ignored/);
+  assert(!fs.existsSync(path.join(p.bundle, 'executions/was-ignored/run-start.json')));
 });
 
 test('public bundle preflight distinguishes Git failures from not-ignored paths', t => {
