@@ -172,10 +172,18 @@ function execute(dir, name, command, cwd, env, timeoutSeconds = 0, binding = {},
   return finish;
 }
 
+function checkBundleLocation(bundle) {
+  const location = path.relative(ROOT, path.resolve(bundle));
+  if (location === '..' || location.startsWith(`..${path.sep}`) || path.isAbsolute(location)) return;
+  const ignored = spawnSync('git', ['check-ignore', '--quiet', '--', `${location}${path.sep}`], { cwd: ROOT });
+  assert(location && ignored.status === 0, 'bundle must be outside the checkout or git-ignored (for example tmp/measured)');
+}
+
 function plan(bundle, executionId, profile, filter, metadata = {}) {
   id(executionId); assert(PROFILES.includes(profile)); assert(filter && !filter.startsWith('-'), 'a narrow filter is required');
   assert(!filter.startsWith(':tag:'), 'select generated case names, not tags');
   assert(Object.keys(metadata).every(key => ['consumer', 'artifactRole', 'lane', 'workflowRun', 'workflowAttempt', 'behaviorCases'].includes(key)), 'unknown metadata');
+  checkBundleLocation(bundle);
   fs.mkdirSync(bundle, { recursive: true });
   const planFile = path.join(bundle, 'plan.json');
   const existing = fs.existsSync(planFile) ? read(planFile) : { schemaVersion: 1, executions: [] };
@@ -315,6 +323,7 @@ function checkLiveInputs(entry, dir) {
   }
 }
 function run(bundle, executionId) {
+  checkBundleLocation(bundle);
   const manifest = read(path.join(bundle, 'plan.json')); validatePlan(manifest);
   const entry = manifest.executions.find(item => item.id === executionId); assert(entry, 'unknown execution');
   const dir = path.join(bundle, 'executions', id(executionId));
@@ -342,6 +351,9 @@ function totals(cases) {
   result.properlyImplementedPercent = cases.length ? Number((100 * result.properlyImplemented / cases.length).toFixed(2)) : 0;
   result.attempts = cases.reduce((sum, item) => sum + item.attempts.length, 0);
   return result;
+}
+function plannedArtifact(entry) {
+  return hash(json([entry.artifactRole, entry.source, entry.runner, entry.toolchain]));
 }
 function normalize(bundle) {
   const plan = read(path.join(bundle, 'plan.json')); validatePlan(plan);
@@ -372,7 +384,7 @@ function normalize(bundle) {
       }
     }
     // Before publication, identify the planned artifact without execution/lane/retry identity.
-    const artifact = component?.digest || `unbuilt:${hash(json([entry.artifactRole, entry.source, entry.runner.component]))}`;
+    const artifact = component?.digest || `unbuilt:${plannedArtifact(entry)}`;
     const runStart = fs.existsSync(path.join(dir, 'run-start.json')) ? read(path.join(dir, 'run-start.json')) : null;
     if (runStart) {
       assert.equal(runStart.identity, identity, 'cross-execution start');
@@ -512,10 +524,15 @@ function normalize(bundle) {
   });
   const selected = executions.filter(entry => entry.selected);
   const selectedKeys = new Set();
-  for (const item of selected.flatMap(entry => entry.cases)) {
+  const plannedKeys = new Map();
+  for (const entry of selected) for (const item of entry.cases) {
     const key = json(item.key);
     assert(!selectedKeys.has(key), 'overlapping selected case key');
     selectedKeys.add(key);
+    const plannedKey = json([plannedArtifact(entry), entry.consumer, entry.profile, item.id]);
+    assert(!plannedKeys.has(plannedKey) || (entry.component && plannedKeys.get(plannedKey)),
+      'overlapping planned case key with unbuilt component');
+    plannedKeys.set(plannedKey, !!entry.component);
   }
   return { schemaVersion: 1, claim: 'Selected local assertions only; not full API support, host durability or shipped qualification.',
     complete: selected.length > 0 && selected.every(entry => entry.complete), executions,

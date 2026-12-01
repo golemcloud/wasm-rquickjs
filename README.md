@@ -2065,7 +2065,8 @@ target version is recorded from the vendored `NODE_VERSION`, validated against i
 by the existing harness. Run from the checkout with no concurrent source edits. Planning and
 execution refuse non-ignored untracked files: stage new sources first so the tracked patch
 fingerprints them. Ignored build-source edits are not captured by that patch; do not use ignored
-files as build inputs:
+files as build inputs. The bundle must be outside the checkout or in a git-ignored directory,
+such as `tmp/measured`; planning rejects unsupported locations before writing evidence:
 
 ```sh
 node tools/measured-report.cjs plan tmp/measured api-1 api parallel__test_path_basename_js
@@ -2110,7 +2111,10 @@ same-lane/profile reruns are retained but not selected automatically: explicitly
 execution IDs with `select <bundle> <id>...`. A missing selected rerun remains incomplete; it never
 borrows earlier green cases. Assembly and verification reject overlapping selected case keys across
 lanes instead of counting them twice or choosing a preferred outcome. Select whole non-overlapping
-executions; unselected evidence remains retained. Existing CI artifact selection is unchanged.
+executions; unselected evidence remains retained. When either component is unbuilt, overlap
+checks also compare planned artifact role, source, runner and toolchain identity. This prevents
+the same planned case from appearing once built and once not-run. For two built components,
+published digests remain authoritative. Existing CI artifact selection is unchanged.
 
 Each execution has an identity-bound `component.json`, immutable attempt `start.json`/`finish.json`
 records and numbered phase records/logs. Missing completion stays `not-run`; a failed prerequisite

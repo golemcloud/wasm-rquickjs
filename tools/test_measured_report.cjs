@@ -145,13 +145,15 @@ test('selected lanes reject overlapping case keys without collapsing distinct pr
 });
 
 test('unbuilt artifacts retain separate incomplete inventories without duplicating the same planned artifact', t => {
-  for (const variant of ['role', 'source', 'features', 'same']) {
+  for (const variant of ['role', 'source', 'features', 'toolchain', 'runner', 'same']) {
     const bundle = root(t);
     const left = entry('left', 'installed', ['shared', 'left-only']);
     const right = entry('right', 'installed', ['shared']); right.lane = 'another-lane';
     if (variant === 'role') right.artifactRole = 'baseline';
     if (variant === 'source') right.source.revision = 'b'.repeat(40);
     if (variant === 'features') right.runner.component = 'full-no-logging-golem-typescript';
+    if (variant === 'toolchain') right.toolchain.rustc = 'different compiler';
+    if (variant === 'runner') right.runner.host = 'another host';
     setup(bundle, [left, right]);
     if (variant === 'same') {
       assert.throws(() => assemble(bundle), /overlapping selected case key/);
@@ -164,6 +166,29 @@ test('unbuilt artifacts retain separate incomplete inventories without duplicati
       assert.equal(report.totals.properlyImplemented, 0);
       assert.notDeepEqual(report.executions[0].cases.find(item => item.id === 'shared').key,
         report.executions[1].cases.find(item => item.id === 'shared').key);
+    }
+  }
+});
+
+test('selected mixed built/unbuilt cases reject planned overlap in either order without overriding built digests', t => {
+  for (const variant of ['built-first', 'unbuilt-first', 'both-built', 'different-toolchain', 'different-source', 'disjoint']) {
+    const bundle = root(t);
+    const left = entry('left', 'bundled', ['shared']);
+    const right = entry('right', 'bundled', [variant === 'disjoint' ? 'other' : 'shared']);
+    right.lane = 'another-lane';
+    if (variant === 'different-toolchain') right.toolchain.rustc = 'different compiler';
+    if (variant === 'different-source') right.source.revision = 'b'.repeat(40);
+    setup(bundle, [left, right]);
+    if (variant === 'unbuilt-first') capture(bundle, right, { shared: ['pass'] });
+    else capture(bundle, left, { shared: ['pass'] });
+    if (variant === 'both-built') capture(bundle, right, { shared: ['pass'] });
+    if (variant === 'built-first' || variant === 'unbuilt-first') {
+      assert.throws(() => assemble(bundle), /overlapping planned case key with unbuilt component/);
+    } else {
+      const report = assemble(bundle); verify(bundle);
+      assert.equal(report.totals.selected, 2);
+      assert.equal(report.totals.pass, variant === 'both-built' ? 2 : 1);
+      assert.equal(report.complete, variant === 'both-built');
     }
   }
 });
@@ -274,6 +299,7 @@ const root = ${JSON.stringify(dir)};
 if (args.includes('--version')) { console.log(command + (process.env.STUB_VERSION || '-1')); process.exit(0); }
 if (command === 'git') {
   if (args[0] === 'rev-parse') console.log('a'.repeat(40));
+  else if (args[0] === 'check-ignore') process.exit(process.env.STUB_BUNDLE_NOT_IGNORED ? 1 : 0);
   else if (args[0] === 'ls-files') {
     if (args.includes('--others')) {
       process.stdout.write(process.env.STUB_UNTRACKED_SOURCE || ''); process.exit(0);
@@ -347,7 +373,23 @@ test('disjoint same-lane fixtures are selected together while overlapping reruns
   const report = read(path.join(p.bundle, 'report.json'));
   assert.equal(report.complete, true); assert.equal(report.totals.selected, 2); assert.equal(report.totals.pass, 2);
   assert.equal(p.call(['select', p.bundle, 'basic', 'rerun']).status, 0);
-  assert.equal(p.call(['assemble', p.bundle]).status, 1, 'overlap must fail even with different built digests');
+  const overlapping = p.call(['assemble', p.bundle]);
+  assert.equal(overlapping.status, 1, 'overlap must fail even with different built digests');
+  assert.match(overlapping.stderr, /overlapping selected cases for one lane/);
+});
+
+test('public planning rejects non-ignored in-checkout bundles before producing evidence', t => {
+  const p = producer(t);
+  const planned = p.call(['plan', p.bundle, 'location', 'bundled', 'ajv/test-01-basic.js'], { STUB_BUNDLE_NOT_IGNORED: '1' });
+  assert.equal(planned.status, 1);
+  assert.match(planned.stderr, /bundle must be outside the checkout or git-ignored/);
+  assert(!fs.existsSync(p.bundle), 'reject the location before writing evidence');
+  const outside = root(t);
+  const external = p.call(['plan', outside, 'external', 'bundled', 'ajv/test-01-basic.js'], { STUB_BUNDLE_NOT_IGNORED: '1' });
+  assert.equal(external.status, 0, external.stderr);
+  assert.equal(p.call(['run', outside, 'external'], { STUB_BUNDLE_NOT_IGNORED: '1' }).status, 0);
+  assert.equal(p.call(['assemble', outside]).status, 0);
+  assert.equal(p.call(['verify', outside]).status, 0);
 });
 
 test('public planning and execution reject untracked build sources', t => {
