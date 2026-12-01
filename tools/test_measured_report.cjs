@@ -444,6 +444,32 @@ test('public bundle preflight rejects alternate-case checkout aliases before wri
   assert(!fs.existsSync(path.join(p.bundle, 'executions/was-ignored/run-start.json')));
 });
 
+test('public bundle preflight terminates at missing Windows drive and UNC roots', t => {
+  const p = producer(t);
+  // Exercise the public API with win32 path semantics and no existing ancestors,
+  // not a native Windows filesystem. Isolate the controlled builtins in a child.
+  const script = `
+const fs = require('node:fs'), path = require('node:path');
+const [file, operation, bundle] = process.argv.slice(1), api = require(file);
+Object.assign(path, { resolve: path.win32.resolve, dirname: path.win32.dirname, basename: path.win32.basename });
+fs.existsSync = () => false;
+fs.mkdirSync = () => { throw new Error('unexpected evidence write'); };
+try {
+  if (operation === 'plan') api.plan(bundle, 'missing-root', 'bundled', 'ajv/test-01-basic.js');
+  else api.run(bundle, 'missing-root');
+} catch (error) { console.error(error.message); process.exitCode = 1; }
+`;
+  for (const bundle of [String.raw`Z:\missing\bundle`, String.raw`\\unreachable\share\missing\bundle`]) {
+    for (const operation of ['plan', 'run']) {
+      const result = spawnSync(process.execPath, ['-e', script, path.join(p.dir, 'tools/measured-report.cjs'), operation, bundle],
+        { cwd: p.dir, encoding: 'utf8', timeout: 2000 });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1); assert.match(result.stderr, /bundle has no existing ancestor/);
+      assert(!fs.existsSync(p.bundle));
+    }
+  }
+});
+
 test('public bundle preflight distinguishes Git failures from not-ignored paths', t => {
   for (const missing of [false, true]) {
     const p = producer(t);

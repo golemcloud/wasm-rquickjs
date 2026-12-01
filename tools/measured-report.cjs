@@ -177,7 +177,9 @@ function checkBundleLocation(bundle) {
   const suffix = [];
   while (!fs.existsSync(ancestor)) {
     suffix.unshift(path.basename(ancestor));
-    ancestor = path.dirname(ancestor);
+    const parent = path.dirname(ancestor);
+    assert(parent !== ancestor, 'bundle has no existing ancestor');
+    ancestor = parent;
   }
   const physical = path.join(fs.realpathSync.native(ancestor), ...suffix);
   const location = path.relative(fs.realpathSync.native(ROOT), physical);
