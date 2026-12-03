@@ -119,6 +119,10 @@ pub enum Command {
         /// template as input; sources are supplied during initialization.
         #[arg(long)]
         js: Vec<Utf8PathBuf>,
+
+        /// Remove core Wasm names after preinitialization.
+        #[arg(long)]
+        strip_core_names: bool,
     },
     /// Inject JavaScript source into a compiled WASM component template
     InjectJs {
@@ -135,6 +139,26 @@ pub enum Command {
         /// then additional modules in order).
         #[arg(long, required = true)]
         js: Vec<Utf8PathBuf>,
+    },
+    /// Extract a name table from a named component (use the production post-Wizer output for optimized builds).
+    ExtractNames {
+        #[arg(long)]
+        input: Utf8PathBuf,
+        #[arg(long)]
+        output: Utf8PathBuf,
+    },
+    /// Resolve Wasm frames in module-index:function-index form using a verified table.
+    DecodeNames {
+        /// Exact Wasm component that raised the trap.
+        #[arg(long)]
+        input: Utf8PathBuf,
+        #[arg(long)]
+        table: Utf8PathBuf,
+        /// BLAKE3 digest of the table from a trusted release record.
+        #[arg(long)]
+        table_digest: String,
+        #[arg(required = true)]
+        frames: Vec<String>,
     },
 }
 
