@@ -3,11 +3,14 @@ mod preinit;
 use anyhow::anyhow;
 use camino::Utf8Path;
 use std::time::Duration;
+use tracing::instrument::WithSubscriber;
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Linker, LinkerInstance, ResourceType};
 use wasmtime::{Cache, CacheConfig, Config, Engine, Store, StoreContextMut};
 use wasmtime_wasi::p2::bindings;
 use wasmtime_wizer::{WasmtimeWizerComponent, Wizer};
+
+const INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 // These providers belong only to the optimizer store, never a deployment host.
 // A fixed clock also makes QuickJS's context-local random seed reproducible.
@@ -113,8 +116,8 @@ pub struct OptimizeOptions<'a> {
     /// template's typed source initializer without changing its Wasm bytes.
     pub sources: Option<&'a [String]>,
     /// Use the caller's shared compilation configuration. It must support
-    /// asynchronous components. Instruction fuel and epoch deadlines are
-    /// unrestricted during pre-initialization, as with the default configuration.
+    /// asynchronous components. The optimizer supplies the epoch deadline for
+    /// its standard initializer. Instruction fuel remains unrestricted.
     pub engine_config: Option<&'a Config>,
     /// Native compilation cache configuration. Each optimization creates its own
     /// cache handle so its result counts only that operation's hits and misses,
@@ -141,8 +144,9 @@ pub struct OptimizeResult {
 /// Reads the component from `input`, runs the specified `init_func` to capture
 /// the initialized state, and writes the pre-initialized component to `output`.
 ///
-/// Filesystem preopens, network acquisition and outgoing HTTP trap during
-/// initialization, including for unmarked templates and custom initializers.
+/// Filesystem preopens and raw network acquisition trap during initialization.
+/// Outgoing Preview 3 HTTP is available only with the standard initializer
+/// (including supplied sources) and the Wizer restore marker.
 /// Other known WASI services and logging retain their real implementations.
 /// Remaining unknown imports are automatically stubbed with trapping functions — if the init code calls them, pre-initialization
 /// will fail with an error identifying the unexpected import call.
@@ -152,6 +156,9 @@ pub struct OptimizeResult {
 /// during pre-initialization. The guest refreshes runtime-owned RNG state and
 /// time origins on restoration. Application values computed during initialization
 /// remain frozen: do not generate secrets or per-instance IDs at module top level.
+/// The standard initializer must finish within 30 seconds, including its async
+/// work and drain. The limit excludes compilation, instantiation and snapshot
+/// extraction.
 /// Unmarked components retain legacy host services with a warning; rebuild old
 /// templates to enable deterministic pre-initialization safely.
 pub async fn optimize_component(
@@ -218,6 +225,10 @@ pub async fn optimize_component_with_options(
         config.wasm_component_model_async(true);
         config
     };
+    let standard_initializer = init_func == "wizer-initialize";
+    if standard_initializer {
+        config.epoch_interruption(true);
+    }
     let cache = options.cache_config.cloned().map(Cache::new).transpose()?;
     if let Some(cache) = &cache {
         config.cache(Some(cache.clone()));
@@ -349,24 +360,36 @@ pub async fn optimize_component_with_options(
         // user-defined WIT interfaces) with trapping functions.
         // We skip wasi: prefixed imports to preserve wasmtime's
         // semver version aliasing for WASI interfaces.
-        preinit::deny_external_io(&mut linker, component)?;
+        preinit::deny_external_io(&mut linker, component, deterministic)?;
         stub_unknown_imports(&mut linker, component)?;
 
         linker.instantiate_async(store, component).await
     };
 
     let optimized = async {
-        if let Some(sources) = options.sources {
+        if standard_initializer {
             let (context, instrumented) = wizer.instrument_component(&wasm_bytes)?;
             let compile_engine = engine.clone();
             let component =
                 tokio::task::spawn_blocking(move || Component::new(&compile_engine, &instrumented))
                     .await??;
-            let instance = instantiate(&mut store, &component).await?;
-            instance
-                .get_typed_func::<(&[String],), ()>(&mut store, init_func_name)?
-                .call_async(&mut store, (sources,))
+            // Instantiation can execute core start functions that call HTTP imports.
+            let instance = instantiate(&mut store, &component)
+                .with_subscriber(tracing::Dispatch::none())
                 .await?;
+            if let Some(sources) = options.sources {
+                let initializer =
+                    instance.get_typed_func::<(&[String],), ()>(&mut store, init_func_name)?;
+                initialize_with_deadline(&mut store, (sources,), initializer).await?;
+            } else {
+                let initializer = instance.get_typed_func::<(), ()>(&mut store, init_func_name)?;
+                initialize_with_deadline(&mut store, (), initializer).await?;
+            }
+            if !store.data().table.is_empty() || store.concurrent_state_table_size() != 0 {
+                return Err(wasmtime::Error::msg(
+                    "Cannot snapshot live host resources or async handles; finish requests and consume or cancel response bodies during module initialization",
+                ));
+            }
             wizer
                 .snapshot_component(
                     &context,
@@ -379,6 +402,7 @@ pub async fn optimize_component_with_options(
         } else {
             wizer
                 .run_component(&mut store, &wasm_bytes, instantiate)
+                .with_subscriber(tracing::Dispatch::none())
                 .await
                 .map(|(optimized, _)| optimized)
         }
@@ -406,6 +430,74 @@ pub async fn optimize_component_with_options(
             misses: cache.cache_misses(),
         }),
     })
+}
+
+async fn initialize_with_deadline<
+    P: wasmtime::component::ComponentNamedList + wasmtime::component::Lower + Send,
+>(
+    store: &mut Store<WizerHost>,
+    params: P,
+    initializer: wasmtime::component::TypedFunc<P, ()>,
+) -> wasmtime::Result<()> {
+    struct Watchdog(
+        Option<std::sync::mpsc::Sender<()>>,
+        Option<std::thread::JoinHandle<()>>,
+    );
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            drop(self.0.take());
+            if let Some(thread) = self.1.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    let engine = store.engine().clone();
+    let deadline = std::time::Instant::now() + INITIALIZATION_TIMEOUT;
+    let (stop, stopped) = std::sync::mpsc::channel();
+    // A Tokio timer cannot interrupt a guest that never hands control back to Tokio.
+    let thread = std::thread::Builder::new()
+        .name("wizer-deadline".into())
+        .spawn(move || {
+            if stopped.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                engine.increment_epoch();
+            }
+        })
+        .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+    let watchdog = Watchdog(Some(stop), Some(thread));
+    store.set_epoch_deadline(1);
+    // WASI HTTP's generated bindings trace arguments, including URL queries.
+    // Scope the dispatcher to polling this initializer; keep guest stderr and
+    // leave the calling application's subscriber alone.
+    let initialize = initializer
+        .call_async(&mut *store, params)
+        .with_subscriber(tracing::Dispatch::none());
+    let result = tokio::time::timeout_at(deadline.into(), initialize).await;
+    drop(watchdog);
+    store.set_epoch_deadline(u64::MAX);
+
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error))
+            if error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::AsyncDeadlock) =>
+        {
+            Err(wasmtime::Error::msg(
+                "Wizer module initialization cannot make progress; check for an unresolved top-level await",
+            ))
+        }
+        Ok(Err(error))
+            if error.downcast_ref::<wasmtime::Trap>() != Some(&wasmtime::Trap::Interrupt) =>
+        {
+            Err(error)
+        }
+        _ => Err(wasmtime::Error::msg(format!(
+            "Wizer module initialization did not finish within {} seconds",
+            INITIALIZATION_TIMEOUT.as_secs()
+        ))),
+    }
 }
 
 /// Prefixes for imports that are handled by real implementations

@@ -113,7 +113,7 @@ impl AsyncWrite for Stderr {
     }
 }
 
-fn denied_interface(name: &str) -> bool {
+fn denied_interface(name: &str, allow_p3_http: bool) -> bool {
     let interface = name.split('@').next().unwrap_or(name);
     matches!(
         interface,
@@ -128,7 +128,7 @@ fn denied_interface(name: &str) -> bool {
             interface,
             "wasi:sockets/types" | "wasi:sockets/ip-name-lookup"
         ))
-        || (interface == "wasi:http/client" && name.contains("@0.3."))
+        || (!allow_p3_http && interface == "wasi:http/client" && name.contains("@0.3."))
 }
 
 /// Replace complete interfaces, never individual entries in a resource-bearing
@@ -141,6 +141,7 @@ fn denied_interface(name: &str) -> bool {
 pub(super) fn deny_external_io(
     linker: &mut Linker<WizerHost>,
     component: &Component,
+    allow_p3_http: bool,
 ) -> wasmtime::Result<()> {
     let engine = linker.engine().clone();
     let mut seen_resources = Vec::new();
@@ -152,7 +153,7 @@ pub(super) fn deny_external_io(
             }
             continue;
         };
-        let denied = denied_interface(interface);
+        let denied = denied_interface(interface, allow_p3_http);
         let mut provider = if denied {
             Some(linker.instance(interface)?)
         } else {

@@ -231,8 +231,18 @@ values, exported resources, and HTTP `fetch`.
   synchronous export cannot return its reader before a backpressured writer starts.
 - The error arm of an exported top-level `result<T, E>` cannot contain `future<T>` or `stream<T>`.
 
-Wizer pre-initialization (`optimize`) supports Preview 3 components. Module
-initialization must become quiescent before the snapshot and cannot leave timers or tasks pending.
+Wizer pre-initialization (`optimize`) supports Preview 3 components. Module-level
+`await` can wait for supported host work, such as timers, before the snapshot.
+Outgoing Preview 3 HTTP is available in the standard initializer for templates
+with the Wizer restore marker, whether source is supplied or already embedded. The standard
+initializer has 30 seconds to complete and drain its work; the limit does not
+include Wasm compilation, component instantiation (which runs no JavaScript) or
+snapshot extraction. The snapshot cannot retain
+pending timers or tasks. Without Wizer, an asynchronous export can initialize
+modules that await host work. A synchronous first export can only initialize
+modules whose evaluation completes using JavaScript jobs alone. If module
+initialization fails or its first export is cancelled, later exports of that
+instance fail instead of seeing partially initialized modules.
 Runtime arguments and environment variables are restored before the first export runs; modules
 must not capture their values or immutable aliases during top-level initialization.
 
@@ -277,7 +287,7 @@ discarding ordinary loader errors or successful modules. Values computed from
 caught absence remain frozen in the snapshot, so perform any filesystem-dependent
 work again after restoration when needed.
 
-Socket/DNS/HTTP/WebSocket acquisition, SQLite opens (including `:memory:`),
+Socket/DNS/WebSocket acquisition, SQLite opens (including `:memory:`),
 execution-job creation, and `process.chdir()` still fail the build immediately.
 Catching a JavaScript exception cannot suppress these policy failures.
 The diagnostic identifies the operation and recommends moving it into an exported

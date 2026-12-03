@@ -258,8 +258,9 @@ impl JsState {
     /// Phase 2b: import and evaluate the user module. Must run after
     /// `init_engine()`.
     async fn init_user_module(&self) {
+        let sync = SYNC_ENTRY.get();
         super::runtime_services::with_component_context(&self.ctx, async |ctx| {
-            Module::evaluate(
+            let evaluation = Module::evaluate(
                 ctx.clone(),
                 "__wasm_rquickjs_init_entry",
                 format!(
@@ -276,29 +277,31 @@ impl JsState {
                     "Failed to evaluate module initialization:\n{}",
                     format_caught_error(e)
                 )
-            })
-            .finish::<()>()
-            .catch(&ctx)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "Failed to finish module initialization:\n{}",
-                    format_caught_error(e)
-                )
             });
+            finish_module_promise(evaluation, sync)
+                .await
+                .catch(&ctx)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "Failed to finish module initialization:\n{}",
+                        format_caught_error(e)
+                    )
+                });
 
             for (name, _) in crate::JS_ADDITIONAL_MODULES.iter() {
                 if crate::internal::module_loading::is_reserved_embedded_module_name(name) {
                     continue;
                 }
-                Module::import(&ctx, name.to_string())
+                let import = Module::import(&ctx, name.to_string())
                     .catch(&ctx)
                     .unwrap_or_else(|e| {
                         panic!(
                             "Failed to import user module {name}:\n{}",
                             format_caught_error(e)
                         )
-                    })
-                    .finish::<()>()
+                    });
+                finish_module_promise(import, sync)
+                    .await
                     .catch(&ctx)
                     .unwrap_or_else(|e| {
                         panic!(
@@ -370,32 +373,57 @@ impl JsState {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+async fn finish_module_promise(promise: Promise<'_>, sync: bool) -> rquickjs::Result<()> {
+    if sync {
+        match promise.finish() {
+            Err(Error::WouldBlock) => panic!(
+                "Module initialization is pending in a synchronous export; use an async export for startup that awaits host work"
+            ),
+            result => result,
+        }
+    } else {
+        promise.into_future().await
+    }
+}
+
+#[derive(Clone, Copy)]
 enum InitState {
     NotStarted,
     InProgress,
     WizerPreInitialized,
     Done,
+    Failed,
 }
 
 static mut STATE: Option<JsState> = None;
 static mut INIT: InitState = InitState::NotStarted;
 
-/// Cooperative yield: returns `Pending` exactly once (re-waking immediately) so
-/// that another concurrent task can make progress. Used to wait for an in-flight
-/// initialization without busy-spinning the host.
-struct YieldNow(bool);
+thread_local! {
+    static SYNC_ENTRY: Cell<bool> = const { Cell::new(false) };
+    static INIT_WAITERS: RefCell<Vec<futures::channel::oneshot::Sender<()>>> = const { RefCell::new(Vec::new()) };
+}
 
-impl Future for YieldNow {
-    type Output = ();
+struct Initializing;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-        if self.0 {
-            Poll::Ready(())
-        } else {
-            self.0 = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
+impl Initializing {
+    fn begin() -> Self {
+        unsafe { INIT = InitState::InProgress };
+        Self
+    }
+
+    fn complete(self, state: InitState) {
+        unsafe { INIT = state };
+    }
+}
+
+impl Drop for Initializing {
+    fn drop(&mut self) {
+        // A dropped initializer cannot be restarted over partly evaluated JS.
+        if matches!(unsafe { INIT }, InitState::InProgress) {
+            unsafe { INIT = InitState::Failed };
+        }
+        for waiter in INIT_WAITERS.with_borrow_mut(std::mem::take) {
+            let _ = waiter.send(());
         }
     }
 }
@@ -403,16 +431,13 @@ impl Future for YieldNow {
 /// Async init-once for the shared runtime. Safe under concurrent exported calls:
 /// the component is single-threaded and cooperatively scheduled, so the
 /// `NotStarted -> InProgress` transition happens atomically between await points;
-/// concurrent callers observe `InProgress` and yield until initialization is
-/// `Done`.
+/// concurrent callers wait for the initializer to publish its terminal state.
 #[allow(static_mut_refs)]
 pub async fn ensure_initialized() -> &'static JsState {
     loop {
         match unsafe { INIT } {
             InitState::NotStarted => {
-                unsafe {
-                    INIT = InitState::InProgress;
-                }
+                let initializing = Initializing::begin();
                 super::refresh_component_cwd();
                 let state = super::invocation::as_runtime(JsState::new_base()).await;
                 unsafe {
@@ -423,31 +448,32 @@ pub async fn ensure_initialized() -> &'static JsState {
                 super::invocation::as_runtime(unsafe { STATE.as_ref().unwrap() }.finish_init())
                     .await;
                 super::invocation::finish(super::invocation::RUNTIME_OWNER);
-                unsafe {
-                    INIT = InitState::Done;
-                }
+                initializing.complete(InitState::Done);
                 return unsafe { STATE.as_ref().unwrap() };
             }
             InitState::InProgress => {
-                YieldNow(false).await;
+                assert!(
+                    !SYNC_ENTRY.get(),
+                    "A synchronous export cannot wait for module initialization"
+                );
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                INIT_WAITERS.with_borrow_mut(|waiters| waiters.push(sender));
+                let _ = receiver.await;
             }
             InitState::WizerPreInitialized => {
-                unsafe {
-                    INIT = InitState::InProgress;
-                }
+                let initializing = Initializing::begin();
                 // Fail closed before process refresh can invoke application JS.
                 super::restore_runtime_state();
                 let state = unsafe { STATE.as_ref().unwrap() };
                 super::invocation::as_runtime(JsState::refresh_process_env(state)).await;
                 super::invocation::finish(super::invocation::RUNTIME_OWNER);
-                unsafe {
-                    INIT = InitState::Done;
-                }
+                initializing.complete(InitState::Done);
                 return state;
             }
             InitState::Done => {
                 return unsafe { STATE.as_ref().unwrap() };
             }
+            InitState::Failed => panic!("Module initialization did not complete"),
         }
     }
 }
@@ -1075,6 +1101,13 @@ where
 /// synchronous exported-resource Guest methods (constructor, sync method, sync static), which
 /// cannot be `async fn` but must call into the async QuickJS runtime.
 pub fn run_sync<T: 'static>(future: impl Future<Output = T>) -> T {
+    struct SyncEntry(bool);
+    impl Drop for SyncEntry {
+        fn drop(&mut self) {
+            SYNC_ENTRY.set(self.0);
+        }
+    }
+    let _sync = SyncEntry(SYNC_ENTRY.replace(true));
     wit_bindgen_p3::rt::async_support::block_on(future)
 }
 
@@ -1083,10 +1116,7 @@ pub fn run_sync<T: 'static>(future: impl Future<Output = T>) -> T {
 pub async fn wizer_initialize() {
     super::preinit::begin();
 
-    unsafe {
-        INIT = InitState::InProgress;
-    }
-
+    let initializing = Initializing::begin();
     let state = JsState::new_base().await;
     unsafe {
         STATE = Some(state);
@@ -1110,11 +1140,8 @@ pub async fn wizer_initialize() {
     .await;
     assert!(timers_empty, "pending timers/tasks at snapshot time");
 
-    unsafe {
-        INIT = InitState::WizerPreInitialized;
-    }
-
     super::preinit::complete();
+    initializing.complete(InitState::WizerPreInitialized);
 }
 
 pub fn acquire_js_resource<'js>(ctx: &Ctx<'js>, resource: Object<'js>) -> rquickjs::Result<usize> {

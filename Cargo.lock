@@ -3449,6 +3449,7 @@ dependencies = [
  "syn 2.0.117",
  "tokio",
  "toml_edit",
+ "tracing",
  "wasm-encoder 0.251.0",
  "wasmparser 0.251.0",
  "wasmtime",
