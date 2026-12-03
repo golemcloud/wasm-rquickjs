@@ -65,6 +65,7 @@ fn main() {
             output,
             init_func,
             js,
+            strip_core_names,
         } => {
             let sources: Vec<String> = js
                 .iter()
@@ -77,6 +78,7 @@ fn main() {
                 .collect();
             let options = wasm_rquickjs::OptimizeOptions {
                 sources: (!js.is_empty()).then_some(sources.as_slice()),
+                strip_core_names: *strip_core_names,
                 ..Default::default()
             };
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -110,5 +112,38 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Command::ExtractNames { input, output } => {
+            let extracted = std::fs::read(input)
+                .map_err(anyhow::Error::from)
+                .and_then(|named| wasm_rquickjs::names::extract(&named))
+                .and_then(|extracted| {
+                    std::fs::write(output, &extracted.table)?;
+                    Ok(extracted)
+                });
+            match extracted {
+                Ok(extracted) => println!("digest {}", extracted.digest),
+                Err(err) => {
+                    eprintln!("Error extracting names: {err:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::DecodeNames {
+            input,
+            table,
+            table_digest,
+            frames,
+        } => match std::fs::read(input)
+            .and_then(|wasm| Ok((wasm, std::fs::read(table)?)))
+            .map_err(anyhow::Error::from)
+            .and_then(|(wasm, table)| {
+                wasm_rquickjs::names::decode(&wasm, &table, table_digest, frames)
+            }) {
+            Ok(lines) => lines.into_iter().for_each(|line| println!("{line}")),
+            Err(err) => {
+                eprintln!("Error decoding names: {err:#}");
+                std::process::exit(1);
+            }
+        },
     };
 }
