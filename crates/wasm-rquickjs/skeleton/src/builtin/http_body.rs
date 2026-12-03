@@ -107,6 +107,18 @@ enum ResponseBodyState {
     Consumed,
 }
 
+pub(crate) fn request_error(error: &ErrorCode, method: &str, url: &str) -> String {
+    if !crate::internal::preinit::is_active() {
+        return format!("{error:?}");
+    }
+    let origin = url::Url::parse(url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|_| "unknown origin".into());
+    let detail = format!("{error:?}");
+    let kind = detail.split(['(', '{']).next().unwrap_or_default().trim();
+    format!("{method} {origin}: {kind}")
+}
+
 /// Owns a native Preview 3 response until its body reaches EOF or is deliberately discarded.
 ///
 /// A cancelled `read_chunk` future leaves the current state in this owner. This lets a surviving
@@ -115,6 +127,7 @@ enum ResponseBodyState {
 pub(crate) struct ResponseBody {
     state: ResponseBodyState,
     recovered_read: RecoveredRead,
+    preinit_handle: Option<crate::internal::preinit::HttpHandle>,
 }
 
 impl ResponseBody {
@@ -122,6 +135,7 @@ impl ResponseBody {
         Self {
             state: ResponseBodyState::Consumed,
             recovered_read: Rc::new(RefCell::new(RecoveredReadState::default())),
+            preinit_handle: None,
         }
     }
 
@@ -129,11 +143,13 @@ impl ResponseBody {
         Self {
             state: ResponseBodyState::Unconsumed(response),
             recovered_read: Rc::new(RefCell::new(RecoveredReadState::default())),
+            preinit_handle: crate::internal::preinit::HttpHandle::track(),
         }
     }
 
     pub(crate) fn discard(&mut self) {
         self.state = ResponseBodyState::Consumed;
+        self.preinit_handle = None;
     }
 
     #[cfg(feature = "internal-test-execution")]
@@ -226,7 +242,7 @@ impl ResponseBody {
             drop(response_result.take());
             result.as_mut().await
         };
-        self.state = ResponseBodyState::Consumed;
+        self.discard();
         match outcome {
             Ok(_) => Ok(None),
             Err(error) => Err(format!("HTTP response body error: {error:?}")),

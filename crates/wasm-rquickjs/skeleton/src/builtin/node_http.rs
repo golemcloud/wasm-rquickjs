@@ -52,7 +52,7 @@ pub mod native_module {
 pub(crate) struct RawResponse {
     status: u16,
     headers: Vec<Vec<String>>,
-    response: Response,
+    body: ResponseBody,
 }
 
 enum RequestState {
@@ -236,7 +236,6 @@ impl NodeHttpClientRequest {
         ctx: Ctx<'js>,
         chunk: Option<TypedArray<'js, u8>>,
     ) -> rquickjs::Result<()> {
-        crate::internal::preinit::check("HTTP request", "remote endpoint");
         if self.aborted {
             return Err(Exception::throw_message(&ctx, "Request has been aborted"));
         }
@@ -292,8 +291,10 @@ impl NodeHttpClientRequest {
             &path_with_query,
         )?;
 
+        let handle = crate::internal::preinit::HttpHandle::track();
         let send_future: SendFuture = Box::pin(crate::internal::custom_invocation_context::scoped(
             async move {
+                let _handle = handle;
                 let write_fut = async move {
                     // `write_all` returns any bytes it could not deliver; dropping the writer closes
                     // the request body stream and dropping the trailers writer resolves it to the
@@ -335,7 +336,7 @@ impl NodeHttpClientRequest {
         if let RequestState::Sending { send_future } = taken {
             let response = send_future
                 .await
-                .map_err(|err| throw_http_error(&ctx, &err))?;
+                .map_err(|err| throw_http_error(&ctx, &err, &self.method, &self.url))?;
 
             let status = response.get_status_code();
             let headers = fields_to_pairs(&response.get_headers());
@@ -343,7 +344,7 @@ impl NodeHttpClientRequest {
             self.state = RequestState::ResponseReady(RawResponse {
                 status,
                 headers,
-                response,
+                body: ResponseBody::new(response),
             });
             Ok(())
         } else {
@@ -450,7 +451,7 @@ impl NodeHttpIncomingResponse {
     pub(crate) fn from_raw_response(raw: RawResponse) -> Self {
         NodeHttpIncomingResponse {
             body: RefCell::new(IncomingBody {
-                source: Some(ResponseBody::new(raw.response)),
+                source: Some(raw.body),
                 active_abort: None,
                 discarded: false,
             }),
@@ -556,9 +557,9 @@ fn http_error_to_node_code(err: &ErrorCode) -> &'static str {
     }
 }
 
-fn throw_http_error(ctx: &Ctx<'_>, err: &ErrorCode) -> rquickjs::Error {
+fn throw_http_error(ctx: &Ctx<'_>, err: &ErrorCode, method: &str, url: &str) -> rquickjs::Error {
     let code = http_error_to_node_code(err);
-    let message = format!("{err:?}");
+    let message = super::http_body::request_error(err, method, url);
     let escaped = message.replace('\\', "\\\\").replace('"', "\\\"");
     Exception::throw_message(
         ctx,

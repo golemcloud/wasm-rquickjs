@@ -2147,6 +2147,42 @@ fn p3_world_level_function_imports_are_importable() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn p3_preinitialization_names_unavailable_awaited_import() -> anyhow::Result<()> {
+    let temp = Utf8TempDir::new()?;
+    write_fixture(
+        temp.path(),
+        indoc! {r#"
+            package test:awaited-import@1.0.0;
+            interface host { load: async func() -> string; }
+            world awaited-import {
+                import host;
+                export run: async func() -> string;
+            }
+        "#},
+        indoc! {r#"
+            import { load } from 'test:awaited-import/host@1.0.0';
+            const value = await load();
+            export function run() { return value; }
+        "#},
+    )?;
+    generate_p3(temp.path())?;
+    let input = build_p3_with_features(temp.path(), "awaited_import", Some("p3,encoding"))?;
+    let output = temp.path().join("optimized.wasm");
+    let error = wasm_rquickjs::optimize_component(&input, &output, "wizer-initialize")
+        .await
+        .expect_err("an unavailable awaited import must prevent snapshot creation");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains(
+            "wizer pre-initialization called unknown import `test:awaited-import/host@1.0.0#load`"
+        ),
+        "{text}"
+    );
+    assert!(!output.exists());
+    Ok(())
+}
+
 #[test]
 fn p3_fetch_get_returns_body_on_wasi_p3() -> anyhow::Result<()> {
     // Strong functional check that `fetch`/HTTP actually *executes* on the Preview 3 path: the

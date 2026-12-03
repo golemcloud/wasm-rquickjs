@@ -440,6 +440,581 @@ fn build_preinit_template_with_modules(
     Ok(template)
 }
 
+#[tokio::test]
+async fn optimizer_snapshots_outbound_p3_http() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = Utf8TempDir::new()?;
+    let root = temp.path();
+    let template =
+        build_preinit_template(root, wasm_rquickjs::GenerationTarget::WasiP3, "p3,encoding")?;
+    // Cover both standard entry paths: supplied sources and already injected JavaScript.
+    for injected in [false, true] {
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/settings", peer.local_addr()?);
+        // The last request starts without a top-level await; draining finishes it.
+        let source = format!(
+            r#"
+            import http from 'node:http';
+            const fetched = await (await fetch({url:?})).text();
+            const node = await new Promise((resolve, reject) => {{
+                http.get({url:?}, response => {{
+                    let body = '';
+                    response.on('data', chunk => {{ body += chunk.toString(); }});
+                    response.on('end', () => resolve(body));
+                    response.on('error', reject);
+                }}).on('error', reject);
+            }});
+            let background;
+            fetch({url:?}).then(response => response.text()).then(text => {{ background = text; }});
+            export function run() {{ return JSON.stringify([fetched, node, background]); }}
+        "#
+        );
+        let server = tokio::spawn(async move {
+            for body in ["fetch-marker", "node-marker", "background-marker"] {
+                let (mut socket, _) = peer.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await?);
+                }
+                assert!(request.starts_with(b"GET /settings HTTP/1.1\r\n"));
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let output = root.join("optimized.wasm");
+        let sources = [source];
+        if injected {
+            let input = root.join("injected.wasm");
+            wasm_rquickjs::inject_js_into_component(&template, &input, &[sources[0].as_str()])?;
+            optimize_component(&input, &output, "wizer-initialize").await?;
+        } else {
+            let options = OptimizeOptions {
+                sources: Some(&sources),
+                ..Default::default()
+            };
+            optimize_component_with_options(&template, &output, "wizer-initialize", &options)
+                .await?;
+        }
+        // All responses completed during initialization; the server task then
+        // closes its listener, so the restored instance below cannot fetch again.
+        tokio::time::timeout(std::time::Duration::from_secs(10), server).await???;
+        assert_eq!(
+            run_probe(&output, false).await?.as_deref(),
+            Some(r#"["fetch-marker","node-marker","background-marker"]"#)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimizer_rejects_live_http_bodies_but_accepts_cancellation() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = Utf8TempDir::new()?;
+    let root = temp.path();
+    let template =
+        build_preinit_template(root, wasm_rquickjs::GenerationTarget::WasiP3, "p3,encoding")?;
+    let mut cache = wasmtime::CacheConfig::new();
+    cache.with_directory(root.join("cache"));
+    let fetch = "const response = await fetch(URL);";
+    // Node keeps the response after `end`; the body reached EOF, so it may snapshot.
+    let node = "import http from 'node:http';
+        const response = await new Promise((resolve, reject) => http.get(URL, r => {
+            r.on('data', () => {}); r.on('end', () => resolve(r)); r.on('error', reject);
+        }).on('error', reject));
+        export const live = response;";
+    for (case, source, full_body, succeeds) in [
+        (
+            "unread",
+            format!("{fetch} export const live = response;"),
+            false,
+            false,
+        ),
+        (
+            "partial",
+            format!("{fetch} export const live = response.body.getReader(); await live.read();"),
+            false,
+            false,
+        ),
+        (
+            "cancelled",
+            format!("{fetch} export const retained = response; await response.body.cancel();"),
+            false,
+            true,
+        ),
+        (
+            "consumed",
+            format!(
+                "{fetch} export const live = response.body.getReader(); while (!(await live.read()).done) {{}}"
+            ),
+            true,
+            true,
+        ),
+        ("node-consumed", node.to_string(), true, true),
+        (
+            // A retained opaque redirect from the streamed-body loop holds no live body.
+            "opaque",
+            "const response = await fetch(URL, { method: 'POST', duplex: 'half', redirect: 'manual',
+                body: new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); c.close(); } }) });
+            export const live = response;"
+                .to_string(),
+            false,
+            true,
+        ),
+    ] {
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/body", peer.local_addr()?);
+        let sources = [format!(
+            "{}\nexport function run() {{ return String(response.status ?? response.statusCode); }}",
+            source.replace("URL", &format!("{url:?}"))
+        )];
+        let server = async {
+            let (mut socket, _) = peer.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await?);
+            }
+            let method = if case == "opaque" { "POST" } else { "GET" };
+            assert!(request.starts_with(format!("{method} /body HTTP/1.1\r\n").as_bytes()));
+            let body: &[u8] = if full_body {
+                b"complete-body"
+            } else {
+                b"partial"
+            };
+            let status = if case == "opaque" {
+                "302 Found\r\nLocation: /elsewhere"
+            } else {
+                "200 OK"
+            };
+            socket
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 13\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await?;
+            socket.write_all(body).await?;
+            // Keep the connection open: only the declared length can end a body.
+            std::future::pending::<std::io::Result<()>>().await
+        };
+        let output = root.join(format!("{case}.wasm"));
+        let options = OptimizeOptions {
+            sources: Some(&sources),
+            cache_config: Some(&cache),
+            ..Default::default()
+        };
+        let result = tokio::select! {
+            result = optimize_component_with_options(&template, &output, "wizer-initialize", &options) => result,
+            result = server => panic!("loopback server stopped: {result:?}"),
+        };
+        if succeeds {
+            result?;
+            let status = if case == "opaque" { "0" } else { "200" };
+            assert_eq!(run_probe(&output, false).await?.as_deref(), Some(status));
+        } else {
+            let text = format!(
+                "{:#}",
+                result.expect_err("live HTTP body crossed snapshot boundary")
+            );
+            assert!(text.contains("Cannot snapshot live HTTP"), "{case}: {text}");
+            assert!(!output.exists());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimizer_rejects_live_component_handles_without_js() -> anyhow::Result<()> {
+    let temp = Utf8TempDir::new()?;
+    let input = temp.path().join("component.wasm");
+    let output = temp.path().join("snapshot.wasm");
+    for (imports, call, result) in [
+        (
+            r#"
+            (import "wasi:http/types@0.3.0" (instance $http
+                (export "fields" (type $fields (sub resource)))
+                (export "[constructor]fields" (func (result (own $fields))))))
+            (alias export $http "[constructor]fields" (func $new))
+            (core func $open (canon lower (func $new)))
+        "#,
+            "call $open drop",
+            "i32",
+        ),
+        (
+            r#"
+            (type $body (stream u8))
+            (core func $open (canon stream.new $body))
+        "#,
+            "call $open drop",
+            "i64",
+        ),
+    ] {
+        std::fs::write(
+            &input,
+            wat::parse_str(format!(
+                r#"(component
+            {imports}
+            (core module $m
+                (import "host" "open" (func $open (result {result})))
+                (func (export "init") {call})
+                (func (export "marker")))
+            (core instance $host (export "open" (func $open)))
+            (core instance $i (instantiate $m (with "host" (instance $host))))
+            (func (export "wizer-initialize") (canon lift (core func $i "init")))
+            (func (export "wasm-rquickjs-wizer-restore-v1") (canon lift (core func $i "marker"))))"#
+            ))?,
+        )?;
+        let error = optimize_component(&input, &output, "wizer-initialize")
+            .await
+            .expect_err("live component handle crossed snapshot boundary");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("Cannot snapshot live host resources or async handles"),
+            "{text}"
+        );
+        assert!(!output.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimizer_hides_http_arguments_from_host_traces() -> anyhow::Result<()> {
+    use tracing_subscriber::util::SubscriberInitExt;
+    use wasmtime::component::{Component, Linker, ResourceTable};
+
+    struct Host {
+        table: ResourceTable,
+        http: wasmtime_wasi_http::WasiHttpCtx,
+    }
+    impl wasmtime_wasi_http::WasiHttpView for Host {
+        fn http(&mut self) -> wasmtime_wasi_http::WasiHttpCtxView<'_> {
+            wasmtime_wasi_http::WasiHttpCtxView {
+                ctx: &mut self.http,
+                table: &mut self.table,
+                hooks: wasmtime_wasi_http::default_hooks(),
+            }
+        }
+    }
+    let record = |path: &Utf8Path| -> anyhow::Result<_> {
+        Ok(tracing_subscriber::fmt()
+            .with_env_filter("wasmtime_wasi_http=trace")
+            .with_writer(std::fs::File::create(path)?)
+            .finish()
+            .set_default())
+    };
+
+    let temp = Utf8TempDir::new()?;
+    let input = temp.path().join("component.wasm");
+    let output = temp.path().join("snapshot.wasm");
+    // The core start function passes one sentinel during instantiation and
+    // the initializer passes another; bindings trace string arguments in full.
+    let write_tracing_component = |init_func: &str| -> anyhow::Result<()> {
+        std::fs::write(
+            &input,
+            wat::parse_str(format!(
+                r#"(component
+            (import "wasi:http/types@0.3.0" (instance $http
+                (export "fields" (type $fields (sub resource)))
+                (export "[constructor]fields" (func (result (own $fields))))
+                (export "[method]fields.has"
+                    (func (param "self" (borrow $fields)) (param "name" string) (result bool)))))
+            (alias export $http "fields" (type $fields))
+            (alias export $http "[constructor]fields" (func $new))
+            (alias export $http "[method]fields.has" (func $has))
+            (core module $memory (memory (export "memory") 1))
+            (core instance $memory (instantiate $memory))
+            (alias core export $memory "memory" (core memory $mem))
+            (core func $new (canon lower (func $new)))
+            (core func $has (canon lower (func $has) (memory $mem)))
+            (core func $drop (canon resource.drop $fields))
+            (core module $m
+                (import "host" "memory" (memory 1))
+                (import "host" "new" (func $new (result i32)))
+                (import "host" "has" (func $has (param i32 i32 i32) (result i32)))
+                (import "host" "drop" (func $drop (param i32)))
+                (global $fields (mut i32) (i32.const 0))
+                (data (i32.const 0) "redact-me-start")
+                (data (i32.const 32) "redact-me-init")
+                (func $start
+                    (global.set $fields (call $new))
+                    (drop (call $has (global.get $fields) (i32.const 0) (i32.const 15))))
+                (start $start)
+                (func (export "init")
+                    (drop (call $has (global.get $fields) (i32.const 32) (i32.const 14)))
+                    (call $drop (global.get $fields)))
+                (func (export "marker")))
+            (core instance $host
+                (export "memory" (memory $mem))
+                (export "new" (func $new))
+                (export "has" (func $has))
+                (export "drop" (func $drop)))
+            (core instance $i (instantiate $m (with "host" (instance $host))))
+            (func (export "{init_func}") (canon lift (core func $i "init")))
+            (func (export "wasm-rquickjs-wizer-restore-v1") (canon lift (core func $i "marker"))))"#
+            ))?,
+        )?;
+        Ok(())
+    };
+
+    write_tracing_component("wizer-initialize")?;
+    let control_path = temp.path().join("control.trace");
+    let control = record(&control_path)?;
+    let mut config = wasmtime::Config::new();
+    config
+        .wasm_component_model(true)
+        .wasm_component_model_async(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let mut linker = Linker::new(&engine);
+    wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
+    let mut store = wasmtime::Store::new(
+        &engine,
+        Host {
+            table: ResourceTable::new(),
+            http: wasmtime_wasi_http::WasiHttpCtx::new(),
+        },
+    );
+    let component = Component::from_file(&engine, &input)?;
+    let instance = linker.instantiate_async(&mut store, &component).await?;
+    instance
+        .get_typed_func::<(), ()>(&mut store, "wizer-initialize")?
+        .call_async(&mut store, ())
+        .await?;
+    drop(control);
+    let control = std::fs::read_to_string(&control_path)?;
+    assert!(
+        control.contains("redact-me-start") && control.contains("redact-me-init"),
+        "the recorder did not see unsuppressed HTTP arguments: {control}"
+    );
+
+    for init_func in ["wizer-initialize", "custom-initialize"] {
+        let trace_path = temp.path().join(format!("{init_func}.trace"));
+        write_tracing_component(init_func)?;
+        let capture = record(&trace_path)?;
+        optimize_component(&input, &output, init_func).await?;
+        drop(capture);
+        let trace = std::fs::read_to_string(&trace_path)?;
+        assert!(!trace.contains("redact-me"), "{init_func}: {trace}");
+        assert!(output.exists());
+        std::fs::remove_file(&output)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimizer_bounds_and_reports_http_failures() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let temp = Utf8TempDir::new()?;
+    let root = temp.path();
+    let template =
+        build_preinit_template(root, wasm_rquickjs::GenerationTarget::WasiP3, "p3,encoding")?;
+    let trace_path = root.join("host.trace");
+    let capture = tracing_subscriber::fmt()
+        .with_env_filter("wasmtime_wasi_http=trace")
+        .with_writer(std::fs::File::create(&trace_path)?)
+        .finish()
+        .set_default();
+    let mut cache = wasmtime::CacheConfig::new();
+    cache.with_directory(root.join("cache"));
+    let closed = tokio::net::TcpSocket::new_v4()?;
+    closed.bind("127.0.0.1:0".parse()?)?;
+    let authority = closed.local_addr()?;
+    let fetch = format!("await fetch('http://{authority}/settings?key=redact-me')");
+    let node = format!(
+        "await new Promise((resolve, reject) => http.get('http://user:secret-me@{authority}/settings?key=redact-me', resolve).on('error', reject))"
+    );
+    for (client, request, catch) in [
+        ("fetch", &fetch, false),
+        ("fetch", &fetch, true),
+        ("node", &node, false),
+        ("node", &node, true),
+    ] {
+        let import = if client == "node" {
+            "import http from 'node:http';"
+        } else {
+            ""
+        };
+        let sources = [if catch {
+            format!(
+                "{import} let error; try {{ {request}; }} catch (e) {{ error = e.message; }} export function run() {{ return error; }}"
+            )
+        } else {
+            format!("{import} {request};")
+        }];
+        let output = root.join(format!("refused-{client}-{catch}.wasm"));
+        let result = optimize_component_with_options(
+            &template,
+            &output,
+            "wizer-initialize",
+            &OptimizeOptions {
+                sources: Some(&sources),
+                cache_config: Some(&cache),
+                ..Default::default()
+            },
+        )
+        .await;
+        let diagnostic = if catch {
+            result?;
+            run_probe(&output, false).await?.unwrap()
+        } else {
+            assert!(!output.exists());
+            format!(
+                "{:#}",
+                result.expect_err("uncaught fetch error must fail the build")
+            )
+        };
+        assert!(
+            diagnostic.contains(&format!("GET http://{authority}")),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("redact-me") && !diagnostic.contains("secret-me"),
+            "{diagnostic}"
+        );
+    }
+    for send_headers in [false, true] {
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let sources = [format!(
+            "await (await fetch('http://{}/stalled')).text();",
+            peer.local_addr()?
+        )];
+        let server = async {
+            let (mut socket, _) = peer.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await?);
+            }
+            assert!(request.starts_with(b"GET /stalled HTTP/1.1\r\n"));
+            if send_headers {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na")
+                    .await?;
+            }
+            std::future::pending::<std::io::Result<()>>().await
+        };
+        let output = root.join(format!("stalled-{send_headers}.wasm"));
+        let options = OptimizeOptions {
+            sources: Some(&sources),
+            cache_config: Some(&cache),
+            ..Default::default()
+        };
+        let result = tokio::select! {
+            result = optimize_component_with_options(&template, &output, "wizer-initialize", &options) => result,
+            result = server => panic!("loopback server stopped: {result:?}"),
+        };
+        let diagnostic = format!("{:#}", result.expect_err("stalled fetch must fail build"));
+        assert!(
+            diagnostic.contains("initialization did not finish within 30 seconds"),
+            "{diagnostic}"
+        );
+        assert!(!output.exists());
+    }
+    drop(capture);
+    let trace = std::fs::read_to_string(trace_path)?;
+    assert!(
+        !trace.contains("redact-me") && !trace.contains("secret-me"),
+        "HTTP query or credentials leaked into host traces"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn module_startup_awaits_timers_before_snapshot() -> anyhow::Result<()> {
+    let temp = Utf8TempDir::new()?;
+    let root = temp.path();
+    let template =
+        build_preinit_template(root, wasm_rquickjs::GenerationTarget::WasiP3, "p3,encoding")?;
+    let source = r#"
+        const value = await new Promise(resolve => setTimeout(() => resolve('settled'), 12).unref());
+        const frozen = [Date.now(), performance.now()];
+        setInterval(() => { throw new Error('unrelated timer fired'); }, 120000).unref();
+        export function run() { return JSON.stringify([value, ...frozen]); }
+        export default new Promise(() => {});
+    "#;
+    let input = root.join("injected.wasm");
+    let output = root.join("output.wasm");
+    wasm_rquickjs::inject_js_into_component(&template, &input, &[source])?;
+    let sources = [source.to_string()];
+    assert_eq!(
+        run_probe(&input, false)
+            .await?
+            .as_deref()
+            .map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap()[0].clone()),
+        Some(serde_json::json!("settled"))
+    );
+    for (input, sources) in [(&template, Some(sources.as_slice())), (&input, None)] {
+        optimize_component_with_options(
+            input,
+            &output,
+            "wizer-initialize",
+            &OptimizeOptions {
+                sources,
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(
+            run_probe(&output, false).await?.as_deref(),
+            Some(r#"["settled",0,0]"#)
+        );
+    }
+
+    let output = root.join("deadlocked.wasm");
+    let sources = ["await new Promise(() => {});".to_string()];
+    let error = optimize_component_with_options(
+        &template,
+        &output,
+        "wizer-initialize",
+        &OptimizeOptions {
+            sources: Some(&sources),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("a never-settling initializer must fail");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("unresolved top-level await")
+            || text.contains("initialization did not finish"),
+        "{text}"
+    );
+    assert!(!output.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimizer_interrupts_nonyielding_initializer_without_writing_output() -> anyhow::Result<()>
+{
+    let temp = Utf8TempDir::new()?;
+    let input = temp.path().join("spin.wasm");
+    let output = temp.path().join("snapshot.wasm");
+    std::fs::write(
+        &input,
+        wat::parse_str(
+            r#"(component
+            (core module $m
+                (func (export "init") (loop $forever (br $forever))))
+            (core instance $i (instantiate $m))
+            (func (export "wizer-initialize") (canon lift (core func $i "init"))))"#,
+        )?,
+    )?;
+    let error = optimize_component(&input, &output, "wizer-initialize")
+        .await
+        .expect_err("the optimizer must interrupt Wasm even when it never yields");
+    assert!(format!("{error:#}").contains("initialization did not finish"));
+    assert!(!output.exists());
+    Ok(())
+}
+
 #[test]
 fn optimizer_restores_live_services_after_deterministic_preinit() -> anyhow::Result<()> {
     use std::process::Command;
