@@ -11,13 +11,18 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use wasm_rquickjs::{
     EmbeddingMode, GenerationTarget, JsModuleSpec, generate_wrapper_crate_with_target,
 };
-use wasmtime::component::{Accessor, Component, HasSelf, Linker, Resource, bindgen};
-use wasmtime::{Config, Engine, Result, Store};
+use wasmtime::component::{
+    Access, Accessor, Component, FutureProducer, FutureReader, HasSelf, Linker, Resource, bindgen,
+};
+use wasmtime::{Config, Engine, Result, Store, StoreContextMut};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{ResourceTable, WasiCtxBuilder, WasiCtxView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
@@ -34,6 +39,7 @@ bindgen!({
         "golem:durability/durability.custom-invocation-context": Snapshot,
         "golem:durability/durability.live-custom-durable-invocation": Live,
     },
+    imports: { "test:custom-invocation-context/effects.observe": store },
 });
 
 use golem::durability::durability as host_durability;
@@ -59,6 +65,12 @@ struct Host {
     records: Vec<String>,
     exchanges: usize,
     violations: Vec<String>,
+    scope_observations: Arc<Mutex<ScopeObservations>>,
+}
+
+struct ScopeObservations {
+    current: String,
+    drops: Vec<String>,
 }
 
 impl Host {
@@ -113,6 +125,7 @@ impl host_durability::Host for Host {
                     .push(format!("installed a snapshot of closed invocation {name}"));
             }
             self.current = next;
+            self.scope_observations.lock().unwrap().current = self.name(next);
         }
         self.table
             .push(Snapshot(previous))
@@ -131,6 +144,7 @@ impl host_durability::HostLiveCustomDurableInvocation for Host {
     fn enter(&mut self, live: Resource<Live>) {
         let id = self.table.get(&live).expect("unknown live invocation").0;
         self.current = Some(id);
+        self.scope_observations.lock().unwrap().current = self.name(Some(id));
     }
 
     fn drop(&mut self, rep: Resource<Live>) -> Result<()> {
@@ -194,10 +208,62 @@ impl host_effects::Host for Host {
     }
 }
 
-impl<T> host_effects::HostWithStore<T> for HasSelf<Host> {
-    async fn effect(accessor: &Accessor<T, Self>, label: String, delay_ms: u32) {
+impl host_effects::HostWithStore<Host> for HasSelf<Host> {
+    fn observe(
+        mut access: Access<'_, Host, Self>,
+        label: String,
+        ready: bool,
+    ) -> FutureReader<u32> {
+        let scope_observations = access.get().scope_observations.clone();
+        FutureReader::new(
+            &mut access,
+            ScopeFuture {
+                label,
+                ready,
+                scope_observations,
+            },
+        )
+        .unwrap()
+    }
+
+    async fn effect(accessor: &Accessor<Host, Self>, label: String, delay_ms: u32) {
         accessor.with(|mut access| access.get().record(&label));
         tokio::time::sleep(Duration::from_millis(delay_ms.into())).await;
+    }
+}
+
+struct ScopeFuture {
+    label: String,
+    ready: bool,
+    scope_observations: Arc<Mutex<ScopeObservations>>,
+}
+
+impl Drop for ScopeFuture {
+    fn drop(&mut self) {
+        let mut observations = self.scope_observations.lock().unwrap();
+        let event = format!("{}@{}", self.label, observations.current);
+        observations.drops.push(event);
+    }
+}
+
+impl FutureProducer<Host> for ScopeFuture {
+    type Item = u32;
+
+    fn poll_produce(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        mut store: StoreContextMut<Host>,
+        finish: bool,
+    ) -> Poll<Result<Option<u32>>> {
+        let stage = if finish { "drop" } else { "read" };
+        store.data_mut().record(&format!("{stage}:{}", self.label));
+        if finish {
+            Poll::Ready(Ok(None))
+        } else if self.ready {
+            Poll::Ready(Ok(Some(71)))
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -208,6 +274,7 @@ struct Outcome {
     exchanges: usize,
     violations: Vec<String>,
     stderr: String,
+    native_drops: Vec<String>,
 }
 
 async fn run_exports(component_path: &Utf8Path, exports: &[&str]) -> Result<Outcome> {
@@ -260,6 +327,10 @@ async fn run_exports(component_path: &Utf8Path, exports: &[&str]) -> Result<Outc
             records: Vec::new(),
             exchanges: 0,
             violations: Vec::new(),
+            scope_observations: Arc::new(Mutex::new(ScopeObservations {
+                current: "root".into(),
+                drops: Vec::new(),
+            })),
         },
     );
     let bindings =
@@ -274,6 +345,8 @@ async fn run_exports(component_path: &Utf8Path, exports: &[&str]) -> Result<Outc
                 "run-plain" => bindings.call_run_plain(accessor).await,
                 "run-edge-cases" => bindings.call_run_edge_cases(accessor).await,
                 "run-first-scope" => bindings.call_run_first_scope(accessor).await,
+                "run-weak" => bindings.call_run_weak(accessor).await,
+                "close-weak-scope" => bindings.call_close_weak_scope(accessor).await,
                 other => panic!("unknown export {other}"),
             })
             .await??;
@@ -299,6 +372,7 @@ async fn run_exports(component_path: &Utf8Path, exports: &[&str]) -> Result<Outc
         exchanges: host.exchanges,
         violations: host.violations.clone(),
         stderr: String::from_utf8_lossy(&host.stderr.contents()).into_owned(),
+        native_drops: host.scope_observations.lock().unwrap().drops.clone(),
     })
 }
 
@@ -396,6 +470,30 @@ fn waits(records: &[String]) -> Vec<&str> {
         .map(String::as_str)
         .filter(|record| record.starts_with("wait-for@"))
         .collect()
+}
+
+#[test]
+fn p3_weak_future_reads_and_disposal_keep_custom_scope() {
+    let temp = Utf8TempDir::new().expect("temp dir");
+    let wasm = build_component(&temp).expect("generate + build");
+    let outcome = block_on_with_timeout(run_exports(&wasm, &["run-weak", "close-weak-scope"]));
+    assert_eq!(outcome.results, ["weak-returned", "weak-closed"]);
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    for expected in ["read:pending@weak", "read:ready@weak", "completed-71@weak"] {
+        assert!(
+            outcome.records.iter().any(|record| record == expected),
+            "missing {expected}: {:?}",
+            outcome.records
+        );
+    }
+    for expected in ["pending@weak", "unobserved@weak"] {
+        assert!(
+            outcome.native_drops.iter().any(|record| record == expected),
+            "missing {expected}: {:?}",
+            outcome.native_drops
+        );
+    }
+    assert!(!outcome.records.iter().any(|record| record.starts_with("read:unobserved") || record.starts_with("unexpected")), "{:?}", outcome.records);
 }
 
 #[test]

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, Wake};
 use wit_bindgen_p3::rt::async_support::{FutureReader, FutureWriter, StreamReader, StreamWriter};
 
 use super::runtime_services::{
@@ -855,11 +855,19 @@ pub(crate) async fn drain_invocation_before_return() -> bool {
     }
 }
 
-/// Awaits `future` unless any invocation has, or starts meanwhile, an active JavaScript producer:
-/// it may feed a component future/stream that the host reads only after a return, so waiting for
-/// work that depends on it before the return could deadlock. Returns whether `future` completed.
-pub(crate) async fn await_unless_any_writer_activates(future: impl Future<Output = ()>) -> bool {
+/// Keeps the adopting invocation's scheduler running while its adopted work drains. Before the
+/// return, stops waiting when any JavaScript producer activates: the host may only consume its
+/// future/stream after the return. Returns whether the adopted work completed.
+pub(crate) async fn await_adopted_work(
+    future: impl Future<Output = ()>,
+    before_return: bool,
+) -> bool {
     let js_state = ensure_initialized().await;
+    let _drive_guard = spawn_drive_guard(&js_state.rt, &js_state.ctx).await;
+    if !before_return {
+        future.await;
+        return true;
+    }
     let Some(activation) = js_state.writer_lease.wait_for_activation_if_inactive(true) else {
         return false;
     };
@@ -1840,9 +1848,11 @@ pub fn spawn_future_writer<T, R, F>(
     R: for<'js> FromJs<'js> + 'static,
     F: FnOnce(R) -> T + 'static,
 {
-    spawn_local(super::custom_invocation_context::scoped(
-        future_writer_task(js_value, writer, convert),
-    ));
+    let writer_guard = get_js_state().writer_lease.register_writer();
+    spawn_local(super::custom_invocation_context::scoped(async move {
+        let _writer_guard = writer_guard;
+        future_writer_task(js_value, writer, convert).await;
+    }));
 }
 
 async fn try_close_js_stream_iterator(iterator: Persistent<Object<'static>>) -> Result<(), String> {
@@ -2388,19 +2398,107 @@ where
     R: for<'a> IntoJs<'a> + 'static,
     F: FnOnce(T) -> R + 'static,
 {
-    let pending = RefCell::new(Some((reader, wrap)));
-    let start = Function::new(ctx.clone(), move || {
+    let pending = Rc::new(RefCell::new(Some((reader, wrap))));
+    let weak = Rc::new(Cell::new(false));
+    let provenance = super::invocation::weak_read_owner(ctx);
+    let mark_weak = Function::new(ctx.clone(), {
+        let pending = pending.clone();
+        let weak = weak.clone();
+        move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+            if pending.borrow().is_none() {
+                return Err(Exception::throw_type(&ctx, "future read already started"));
+            }
+            let state = super::invocation::weak_reads(&ctx, provenance)?;
+            if !weak.replace(true) {
+                let pending = pending.clone();
+                state.unobserved.borrow_mut().push(Box::pin(
+                    super::custom_invocation_context::scoped(async move {
+                        pending.borrow_mut().take();
+                    }),
+                ));
+            }
+            Ok(())
+        }
+    })?;
+    let check_owner = Function::new(ctx.clone(), {
+        let weak = weak.clone();
+        move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+            if weak.get() {
+                super::invocation::weak_reads(&ctx, provenance)?;
+            }
+            Ok(())
+        }
+    })?;
+    let start = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+        let state = if weak.get() {
+            Some(super::invocation::weak_reads(&ctx, provenance)?)
+        } else {
+            None
+        };
         let (reader, wrap) = pending.borrow_mut().take().expect("future already started");
-        Promised(async move {
-            let payload: T = reader.await;
-            wrap(payload)
-        })
+        let Some(state) = state else {
+            return Promised(async move {
+                let payload: T = reader.await;
+                wrap(payload)
+            })
+            .into_js(&ctx);
+        };
+
+        let (promise, resolve, reject) = Promise::new(&ctx)?;
+        let resolve = Persistent::save(&ctx, resolve);
+        let reject = Persistent::save(&ctx, reject);
+        let completion_state = state.clone();
+        let (abort, registration) = AbortHandle::new_pair();
+        let read = super::custom_invocation_context::scoped(async move {
+            let _ = Abortable::new(
+                async move {
+                    let payload = reader.await;
+                    let js_state = get_js_state();
+                    super::runtime_services::with_component_context(
+                        &js_state.ctx,
+                        async move |ctx| {
+                            if completion_state.closed.get() {
+                                drop(payload);
+                                return;
+                            }
+                            let resolve = resolve.restore(&ctx).expect("weak future resolve lost");
+                            let reject = reject.restore(&ctx).expect("weak future reject lost");
+                            match wrap(payload).into_js(&ctx) {
+                                Ok(value) => resolve.call::<_, ()>((value,)),
+                                Err(error) => {
+                                    let value = if matches!(error, Error::Exception) {
+                                        ctx.catch()
+                                    } else {
+                                        Exception::from_message(ctx.clone(), &error.to_string())
+                                            .expect("failed to create weak future error")
+                                            .into_value()
+                                    };
+                                    reject.call::<_, ()>((value,))
+                                }
+                            }
+                            .expect("failed to settle weak future");
+                            ctx.userdata::<RuntimeServices>()
+                                .expect("runtime services not initialized")
+                                .timers
+                                .wake_hub
+                                .wake_by_ref();
+                        },
+                    )
+                    .await;
+                },
+                registration,
+            )
+            .await;
+        });
+        state.register(abort, spawn_local(read));
+        promise.into_js(&ctx)
     })?;
     let make: Function = ctx.eval(
-        r#"(start) => {
+        r#"(start, markWeak, checkOwner) => {
             let promise;
-            const observe = () => promise ??= start();
+            const observe = () => { checkOwner(); return promise ??= start(); };
             return {
+                weak() { markWeak(); return this; },
                 then(resolve, reject) { return observe().then(resolve, reject); },
                 catch(reject) { return observe().catch(reject); },
                 finally(callback) { return observe().finally(callback); },
@@ -2408,7 +2506,7 @@ where
             };
         }"#,
     )?;
-    make.call((start,))
+    make.call((start, mark_weak, check_owner))
 }
 
 /// An `IntoJs` wrapper that creates a promise-compatible thenable inside the QuickJS context,

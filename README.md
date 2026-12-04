@@ -210,6 +210,18 @@ support the Component Model async ABI.
   respectively, both directly and when nested in composite parameter/result types.
 - `fetch` / HTTP uses the `wasi:http` Preview 3 (`wasi:http/handler`) async client.
 
+**Weak future observation:**
+
+A received component future is a lazy, promise-compatible thenable. Its `.weak()` method marks
+the read before observation and returns the same thenable. A weak observer receives values while
+its asynchronous export still has ordinary work, including work after its return and component
+producers. It does not keep that invocation alive on its own. At invocation completion, the
+runtime drops remaining weak readers without resolving or rejecting their promises.
+
+Marking after observation throws. Weak futures cannot move between invocations, and marking or
+observing one after its creating invocation finishes throws. Initialization, synchronous exports,
+and non-component JavaScript runtimes do not support weak reads. Ordinary futures are unchanged.
+
 **Building and running:**
 
 The generated crate is still built with `cargo build --target wasm32-wasip2`. Running the resulting
