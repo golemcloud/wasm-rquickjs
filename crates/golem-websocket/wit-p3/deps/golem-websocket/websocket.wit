@@ -33,7 +33,7 @@ interface client {
   resource websocket-connection {
     /// Connect to a WebSocket server at the given URL (ws:// or wss://)
     /// Optional headers for auth, subprotocols, etc.
-    connect: static func(
+    connect: static async func(
       url: string,
       headers: option<list<tuple<string, string>>>,
       /// Defaults to reconnect-automatically. Completed durable operations

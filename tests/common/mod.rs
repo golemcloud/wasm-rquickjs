@@ -17,7 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::thread;
@@ -55,21 +55,19 @@ pub enum WsSentMessage {
 
 pub struct WsMockConnection;
 
+#[derive(Default)]
+pub struct WsConnectControl {
+    pub started: AtomicBool,
+    pub finished: AtomicBool,
+    pub dropped: AtomicUsize,
+    pub fail: bool,
+    pub fail_close: bool,
+    release: tokio::sync::Notify,
+}
+
 impl ws_mock_p3::golem::websocket::client::Host for Host {}
 
 impl ws_mock_p3::golem::websocket::client::HostWebsocketConnection for Host {
-    async fn connect(
-        &mut self,
-        _url: String,
-        _headers: Option<Vec<(String, String)>>,
-        reconstruction_policy: Option<ws_mock_p3::golem::websocket::client::ReconstructionPolicy>,
-    ) -> wasmtime::Result<
-        Result<Resource<WsMockConnection>, ws_mock_p3::golem::websocket::client::Error>,
-    > {
-        assert!(reconstruction_policy.is_none());
-        Ok(Ok(self.table.lock().unwrap().push(WsMockConnection)?))
-    }
-
     async fn send(
         &mut self,
         _self_: Resource<WsMockConnection>,
@@ -97,11 +95,23 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnection for Host {
             .lock()
             .unwrap()
             .push(WsSentMessage::Close(code, reason));
+        if self
+            .ws_connect
+            .as_ref()
+            .is_some_and(|control| control.fail_close)
+        {
+            return Ok(Err(ws_mock_p3::golem::websocket::client::Error::Other(
+                "close refused".to_string(),
+            )));
+        }
         Ok(Ok(()))
     }
 
     async fn drop(&mut self, rep: Resource<WsMockConnection>) -> wasmtime::Result<()> {
         self.table.lock().unwrap().delete(rep)?;
+        if let Some(control) = &self.ws_connect {
+            control.dropped.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -109,6 +119,40 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnection for Host {
 impl ws_mock_p3::golem::websocket::client::HostWebsocketConnectionWithStore<Host>
     for HasSelf<Host>
 {
+    async fn connect(
+        store: &wasmtime::component::Accessor<Host, Self>,
+        _url: String,
+        _headers: Option<Vec<(String, String)>>,
+        reconstruction_policy: Option<ws_mock_p3::golem::websocket::client::ReconstructionPolicy>,
+    ) -> wasmtime::Result<
+        Result<Resource<WsMockConnection>, ws_mock_p3::golem::websocket::client::Error>,
+    > {
+        assert!(reconstruction_policy.is_none());
+        let control = store.with(|mut access| access.get().ws_connect.clone());
+        if let Some(control) = control {
+            control.started.store(true, Ordering::SeqCst);
+            control.release.notified().await;
+            control.finished.store(true, Ordering::SeqCst);
+            if control.fail {
+                return Ok(Err(
+                    ws_mock_p3::golem::websocket::client::Error::ConnectionFailure(
+                        "handshake refused".to_string(),
+                    ),
+                ));
+            }
+        } else {
+            tokio::task::yield_now().await;
+        }
+        store.with(|mut access| {
+            Ok(Ok(access
+                .get()
+                .table
+                .lock()
+                .unwrap()
+                .push(WsMockConnection)?))
+        })
+    }
+
     async fn receive(
         _store: &wasmtime::component::Accessor<Host, Self>,
         _self_: Resource<WsMockConnection>,
@@ -3776,6 +3820,7 @@ impl TestInstance {
             timeout: Duration::from_secs(120),
             log_messages: Arc::new(Mutex::new(Vec::new())),
             ws_sent: Arc::new(Mutex::new(Vec::new())),
+            ws_connect: None,
             #[cfg(feature = "use-golem-wasmtime")]
             io_ctx: Arc::new(Mutex::new(io_ctx)),
             golem_spans: golem_spans.clone(),
@@ -3932,6 +3977,16 @@ impl TestInstance {
 
     pub fn read_ws_sent(&self) -> Vec<WsSentMessage> {
         self.store.data().ws_sent.lock().unwrap().clone()
+    }
+
+    pub fn hold_ws_connect(&mut self, fail: bool, fail_close: bool) -> Arc<WsConnectControl> {
+        let control = Arc::new(WsConnectControl {
+            fail,
+            fail_close,
+            ..Default::default()
+        });
+        self.store.data_mut().ws_connect = Some(control.clone());
+        control
     }
 
     async fn invoke_and_capture_output_inner(
@@ -4538,6 +4593,7 @@ pub struct Host {
     pub timeout: Duration,
     pub log_messages: Arc<Mutex<Vec<(LogLevel, String, String)>>>,
     pub ws_sent: Arc<Mutex<Vec<WsSentMessage>>>,
+    pub ws_connect: Option<Arc<WsConnectControl>>,
     #[cfg(feature = "use-golem-wasmtime")]
     pub io_ctx: Arc<Mutex<wasmtime_wasi::IoCtx>>,
     pub golem_spans: Option<Arc<Mutex<Vec<GolemSpan>>>>,
@@ -4655,6 +4711,17 @@ fn add_wasi_logging_mock(linker: &mut Linker<Host>) -> anyhow::Result<()> {
         |mut ctx: StoreContextMut<'_, Host>,
          (level, context, message): (LogLevel, String, String)|
          -> Result<(), wasmtime::Error> {
+            // The guest releases the held handshake only after it has made progress.
+            if message == "websocket-pending-connect: release" {
+                let control = ctx
+                    .data()
+                    .ws_connect
+                    .as_ref()
+                    .expect("pending connect was not configured");
+                assert!(control.started.load(Ordering::SeqCst));
+                assert!(!control.finished.load(Ordering::SeqCst));
+                control.release.notify_one();
+            }
             ctx.data_mut()
                 .log_messages
                 .lock()

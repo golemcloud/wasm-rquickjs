@@ -178,9 +178,14 @@ class WebSocket {
     }
 
     _connectAsync() {
-        Promise.resolve().then(() => {
+        Promise.resolve().then(async () => {
             try {
-                this._connection = ws_connect(this._url, this._protocols);
+                const connection = await ws_connect(this._url, this._protocols);
+                if (this._readyState !== CONNECTING) {
+                    try { connection.close(undefined, undefined); } catch (_) {}
+                    return;
+                }
+                this._connection = connection;
                 this._readyState = OPEN;
                 if (this._protocols.length > 0) {
                     this._protocol = this._protocols[0];
@@ -188,6 +193,7 @@ class WebSocket {
                 this._dispatch('open', { type: 'open' });
                 this._startReceiveLoop();
             } catch (e) {
+                if (this._readyState !== CONNECTING) return;
                 this._readyState = CLOSED;
                 this._dispatch('error', new ErrorEvent(e.message || String(e)));
                 this._dispatch('close', new CloseEvent(1006, '', false));
@@ -486,15 +492,25 @@ class WebSocketStream {
         this._connection = null;
         this._readableController = null;
         this._writableStarted = false;
+        this._pendingClose = null;
 
         // Connect asynchronously
-        Promise.resolve().then(() => {
+        Promise.resolve().then(async () => {
             try {
-                this._connection = ws_connect(this._url, this._protocols);
+                this._connection = await ws_connect(this._url, this._protocols);
             } catch (e) {
                 const err = new Error(e.message || String(e));
                 rejectOpened(err);
                 rejectClosed(err);
+                return;
+            }
+
+            if (this._pendingClose) {
+                const { code, reason } = this._pendingClose;
+                this._pendingClose = null;
+                this._closeConnection(code, reason);
+                rejectOpened(new Error('WebSocketStream is closed'));
+                resolveClosed({ closeCode: code, reason });
                 return;
             }
 
@@ -584,6 +600,8 @@ class WebSocketStream {
                 this._connection.close(code, reason);
             } catch (_) {}
             this._connection = null;
+        } else if (!this._pendingClose) {
+            this._pendingClose = { code, reason };
         }
     }
 

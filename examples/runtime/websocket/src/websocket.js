@@ -64,3 +64,85 @@ export const testReceiveCloseReentrancy = async () => {
     });
     return ws.readyState === WebSocket.CLOSED;
 };
+
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+export const testPendingConnect = async (closeEarly, shouldFail) => {
+    const events = [];
+    const ws = new WebSocket('ws://localhost:9999/echo');
+    const closed = new Promise((resolve) => {
+        ws.onopen = () => {
+            events.push('open');
+            ws.send('connected');
+            ws.close(3001, 'connected');
+        };
+        ws.onerror = (event) => events.push(
+            event.message.includes('handshake refused') ? 'error' : 'wrong-error'
+        );
+        ws.onclose = (event) => {
+            events.push(`close:${event.code}:${event.reason}`);
+            resolve();
+        };
+    });
+
+    await nextTurn();
+    if (ws.readyState !== WebSocket.CONNECTING || events.length !== 0) {
+        throw new Error('the held handshake must leave the socket connecting');
+    }
+    if (closeEarly) {
+        ws.close(3002, 'pending');
+        ws.close(3003, 'ignored');
+    }
+    console.info('websocket-pending-connect: release');
+    await closed;
+    await nextTurn();
+
+    const expected = closeEarly ? ['close:3002:pending']
+        : shouldFail ? ['error', 'close:1006:']
+        : ['open', 'close:3001:connected'];
+    return ws.readyState === WebSocket.CLOSED
+        && JSON.stringify(events) === JSON.stringify(expected);
+};
+
+export const testStreamPendingConnect = async (closeEarly, shouldFail) => {
+    const stream = new WebSocketStream('ws://localhost:9999/echo');
+    let openedSettled = false;
+    let closedSettled = false;
+    const opened = stream.opened.then(
+        (value) => { openedSettled = true; return { value }; },
+        (error) => { openedSettled = true; return { error: error.message }; },
+    );
+    const closed = stream.closed.then(
+        (value) => { closedSettled = true; return { value }; },
+        (error) => { closedSettled = true; return { error: error.message }; },
+    );
+
+    await nextTurn();
+    if (openedSettled || closedSettled) {
+        throw new Error('the held handshake must not settle the stream');
+    }
+    if (closeEarly) {
+        stream.close({ closeCode: 3002, reason: 'pending' });
+        stream.close({ closeCode: 3003, reason: 'ignored' });
+    }
+    console.info('websocket-pending-connect: release');
+    const openResult = await opened;
+    if (shouldFail) {
+        const closeResult = await closed;
+        return openResult.error?.includes('handshake refused')
+            && closeResult.error?.includes('handshake refused');
+    }
+    if (closeEarly) {
+        const closeResult = await closed;
+        return openResult.error === 'WebSocketStream is closed'
+            && closeResult.value.closeCode === 3002
+            && closeResult.value.reason === 'pending';
+    }
+    const writer = openResult.value.writable.getWriter();
+    await writer.write('connected');
+    // The mock peer closes its receive side; then release the local connection.
+    const closeResult = await closed;
+    stream.close({ closeCode: 3001, reason: 'connected' });
+    if (!closeResult.value) throw new Error(JSON.stringify(closeResult));
+    return closeResult.value.closeCode === 1000 && closeResult.value.reason === '';
+};

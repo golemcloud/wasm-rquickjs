@@ -43,16 +43,16 @@ pub mod native_module {
     pub use super::WsConnection;
 
     #[rquickjs::function]
-    pub fn ws_connect(
+    pub async fn ws_connect(
         ctx: rquickjs::Ctx<'_>,
         url: String,
         protocols: Vec<String>,
     ) -> rquickjs::Result<super::WsConnection> {
-        super::ws_connect_impl(&ctx, url, protocols)
+        super::ws_connect_impl(&ctx, url, protocols).await
     }
 }
 
-fn ws_connect_impl(
+async fn ws_connect_impl(
     ctx: &Ctx<'_>,
     url: String,
     protocols: Vec<String>,
@@ -67,7 +67,7 @@ fn ws_connect_impl(
         )])
     };
 
-    match WebsocketConnection::connect(&url, headers.as_deref(), None) {
+    match WebsocketConnection::connect(url, headers, None).await {
         Ok(conn) => Ok(WsConnection {
             inner: RefCell::new(Some(Rc::new(conn))),
         }),
