@@ -1573,8 +1573,13 @@ export class ClientRequest extends OutgoingMessage {
                     this.destroy(new AbortError(signal.reason));
                 };
                 signal.addEventListener('abort', onAbort, { once: true });
+                const removeAbort = () => signal.removeEventListener('abort', onAbort);
                 this.once('close', () => {
-                    signal.removeEventListener('abort', onAbort);
+                    if (this._response && !this._response.destroyed) {
+                        this._response.once('close', removeAbort);
+                    } else {
+                        removeAbort();
+                    }
                 });
             }
         }
