@@ -146,3 +146,91 @@ export const testStreamPendingConnect = async (closeEarly, shouldFail) => {
     if (!closeResult.value) throw new Error(JSON.stringify(closeResult));
     return closeResult.value.closeCode === 1000 && closeResult.value.reason === '';
 };
+
+export const testPendingIo = async (send, shouldFail) => {
+    const ws = new WebSocket('ws://localhost:9999/echo');
+    const events = [];
+    const closed = new Promise((resolve) => {
+        ws.onerror = (event) => events.push(event.message.includes('send refused') ? 'error' : 'wrong-error');
+        ws.onclose = (event) => {
+            events.push(`close:${event.code}:${event.reason}`);
+            resolve();
+        };
+    });
+    await new Promise((resolve) => { ws.onopen = resolve; });
+    if (send) {
+        const data = new Uint8Array([2, 3]);
+        if (ws.send(data) !== undefined) throw new Error('send must return void');
+        data.fill(9);
+        ws.send('tail');
+    }
+    if (ws.close(3004, 'done') !== undefined) throw new Error('close must return void');
+    ws.close(3005, 'ignored');
+    await nextTurn();
+    if (ws.readyState !== WebSocket.CLOSING || events.length !== 0
+        || ws.bufferedAmount !== (send ? 6 : 0)) {
+        throw new Error('pending I/O must retain buffered data and delay the close event');
+    }
+    console.info('websocket-pending-io: release');
+    await closed;
+    await nextTurn();
+    const expected = send && shouldFail ? ['error', 'close:1006:'] : ['close:3004:done'];
+    if (ws.readyState !== WebSocket.CLOSED || ws.bufferedAmount !== 0
+        || JSON.stringify(events) !== JSON.stringify(expected)) {
+        throw new Error(JSON.stringify({ events, expected, state: ws.readyState, buffered: ws.bufferedAmount }));
+    }
+    if (send && shouldFail) {
+        console.info('websocket-pending-io: release-receive');
+        await nextTurn();
+        if (JSON.stringify(events) !== JSON.stringify(expected)) throw new Error('duplicate terminal event');
+    }
+    return true;
+};
+
+export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
+    const stream = new WebSocketStream('ws://localhost:9999/echo');
+    let closedSettled = false;
+    const closed = stream.closed.then(
+        (value) => { closedSettled = true; return { value }; },
+        (error) => { closedSettled = true; return { error: error.message }; },
+    );
+    const { readable, writable } = await stream.opened;
+    const writer = writable.getWriter();
+    let pending;
+    if (send) {
+        pending = writer.write(new Uint8Array([2, 3]))
+            .then(() => writer.write('tail')).then(() => writer.close());
+    } else if (closeKind === 'abort') {
+        pending = writer.abort('aborted');
+    } else if (closeKind.startsWith('cancel')) {
+        pending = readable.cancel();
+        if (closeKind === 'cancel-close') pending = writer.close();
+    } else if (closeKind.startsWith('public')) {
+        if (stream.close({ closeCode: 3004, reason: 'first' }) !== undefined) {
+            throw new Error('stream close must return void');
+        }
+        stream.close({ closeCode: 3006, reason: 'ignored' });
+        pending = closeKind === 'public-abort' ? writer.abort('ignored')
+            : closeKind === 'public-cancel' ? readable.cancel() : writer.close();
+    } else {
+        pending = writer.close();
+    }
+    let operationSettled = false;
+    const operation = pending.then(
+        () => { operationSettled = true; return {}; },
+        (error) => { operationSettled = true; return { error: error.message }; },
+    );
+    await nextTurn();
+    if (operationSettled || closedSettled) throw new Error('stream I/O settled before the host');
+    console.info('websocket-pending-io: release');
+    const result = await operation;
+    if (send && shouldFail) stream.close();
+    const terminal = await closed;
+    if (closeKind === 'cancel-text' || closeKind === 'cancel-binary') {
+        console.info('websocket-pending-io: release-receive');
+    }
+    await nextTurn();
+    return (send && shouldFail ? result.error?.includes('send refused') : result.error === undefined)
+        && terminal.value.closeCode === (closeKind.startsWith('public') ? 3004 : 1000)
+        && terminal.value.reason === (closeKind.startsWith('public') ? 'first' : closeKind === 'abort' ? 'aborted' : '');
+};

@@ -182,7 +182,7 @@ class WebSocket {
             try {
                 const connection = await ws_connect(this._url, this._protocols);
                 if (this._readyState !== CONNECTING) {
-                    try { connection.close(undefined, undefined); } catch (_) {}
+                    try { await connection.close(undefined, undefined); } catch (_) {}
                     return;
                 }
                 this._connection = connection;
@@ -310,11 +310,11 @@ class WebSocket {
         return {kind: 'text', data: text, byteLength: utf8ByteLength(text)};
     }
 
-    _sendEntry(entry) {
+    async _sendEntry(entry) {
         if (entry.kind === 'text') {
-            this._connection.send_text(entry.data);
+            await this._connection.send_text(entry.data);
         } else {
-            this._connection.send_binary(entry.data);
+            await this._connection.send_binary(entry.data);
         }
         this._bufferedAmount -= entry.byteLength;
     }
@@ -334,11 +334,11 @@ class WebSocket {
                 if (!this._connection || this._readyState === CLOSED) {
                     throw new Error('WebSocket connection is closed');
                 }
-                this._sendEntry(entry);
+                await this._sendEntry(entry);
             }
             this._sendQueue.length = 0;
             this._sendQueueIndex = 0;
-            if (this._pendingClose) this._finishClose();
+            if (this._pendingClose) await this._finishClose();
         } catch (e) {
             this._bufferedAmount = 0;
             this._sendQueue.length = 0;
@@ -386,12 +386,12 @@ class WebSocket {
         if (!this._sendPending) this._drainSendQueue();
     }
 
-    _finishClose() {
+    async _finishClose() {
         const {code, reason} = this._pendingClose;
         this._pendingClose = null;
         try {
             if (this._connection) {
-                this._connection.close(
+                await this._connection.close(
                     code !== undefined && code !== null ? code : undefined,
                     reason !== undefined && reason !== null ? reason : undefined
                 );
@@ -400,9 +400,12 @@ class WebSocket {
             // Ignore close errors
         }
 
+        const wasClosed = this._readyState === CLOSED;
         this._readyState = CLOSED;
         this._connection = null;
-        this._dispatch('close', new CloseEvent(code || 1000, reason || '', true));
+        if (!wasClosed) {
+            this._dispatch('close', new CloseEvent(code || 1000, reason || '', true));
+        }
     }
 
     addEventListener(type, listener, options) {
@@ -493,6 +496,12 @@ class WebSocketStream {
         this._readableController = null;
         this._writableStarted = false;
         this._pendingClose = null;
+        this._closing = null;
+        this._finishClose = (code, reason) => {
+            this._readableController?.close();
+            this._readableController = null;
+            resolveClosed({ closeCode: code, reason });
+        };
 
         // Connect asynchronously
         Promise.resolve().then(async () => {
@@ -508,9 +517,8 @@ class WebSocketStream {
             if (this._pendingClose) {
                 const { code, reason } = this._pendingClose;
                 this._pendingClose = null;
-                this._closeConnection(code, reason);
+                await this._closeConnection(code, reason);
                 rejectOpened(new Error('WebSocketStream is closed'));
-                resolveClosed({ closeCode: code, reason });
                 return;
             }
 
@@ -520,10 +528,11 @@ class WebSocketStream {
             const readable = new ReadableStream({
                 start(controller) {
                     self._readableController = controller;
-                    self._pumpReadable(controller, resolveClosed, rejectClosed);
+                    self._pumpReadable(rejectClosed);
                 },
                 cancel() {
-                    self._closeConnection(1000, '');
+                    self._readableController = null;
+                    return self._closeConnection(1000, '');
                 }
             });
 
@@ -533,22 +542,22 @@ class WebSocketStream {
                         throw new Error('WebSocketStream is closed');
                     }
                     if (typeof chunk === 'string') {
-                        conn.send_text(chunk);
+                        await conn.send_text(chunk);
                     } else if (chunk instanceof ArrayBuffer) {
-                        conn.send_binary(new Uint8Array(chunk));
+                        await conn.send_binary(new Uint8Array(chunk));
                     } else if (ArrayBuffer.isView(chunk)) {
-                        conn.send_binary(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+                        await conn.send_binary(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
                     } else if (typeof Blob !== 'undefined' && chunk instanceof Blob) {
-                        conn.send_binary(new Uint8Array(await chunk.arrayBuffer()));
+                        await conn.send_binary(new Uint8Array(await chunk.arrayBuffer()));
                     } else {
-                        conn.send_text(String(chunk));
+                        await conn.send_text(String(chunk));
                     }
                 },
                 close() {
-                    self._closeConnection(1000, '');
+                    return self._closeConnection(1000, '');
                 },
                 abort(reason) {
-                    self._closeConnection(1000, reason ? String(reason) : '');
+                    return self._closeConnection(1000, reason ? String(reason) : '');
                 }
             });
 
@@ -563,43 +572,51 @@ class WebSocketStream {
         });
     }
 
-    async _pumpReadable(controller, resolveClosed, rejectClosed) {
+    async _pumpReadable(rejectClosed) {
         while (this._connection) {
             try {
                 const result = await this._connection.receive();
                 const [type, data] = result;
 
                 if (type === 'text') {
-                    controller.enqueue(data);
+                    this._readableController?.enqueue(data);
                 } else if (type === 'binary') {
-                    controller.enqueue(data);
+                    this._readableController?.enqueue(data);
                 } else if (type === 'closed') {
                     const code = (data && data.code) || 1000;
                     const reason = (data && data.reason) || '';
-                    controller.close();
-                    resolveClosed({ closeCode: code, reason: reason });
+                    this._finishClose(code, reason);
                     return;
                 } else if (type === 'error') {
                     const err = new Error(data || 'Unknown error');
-                    controller.error(err);
+                    this._readableController?.error(err);
+                    this._readableController = null;
                     rejectClosed(err);
                     return;
                 }
             } catch (e) {
                 const err = new Error(e.message || String(e));
-                controller.error(err);
+                this._readableController?.error(err);
+                this._readableController = null;
                 rejectClosed(err);
                 return;
             }
         }
     }
 
-    _closeConnection(code, reason) {
+    async _closeConnection(code, reason) {
+        if (this._closing) return this._closing;
         if (this._connection) {
-            try {
-                this._connection.close(code, reason);
-            } catch (_) {}
+            const connection = this._connection;
             this._connection = null;
+            this._closing = (async () => {
+                try {
+                    await connection.close(code, reason);
+                } catch (_) {}
+                // Local best-effort close is terminal; an active receive may finish later.
+                this._finishClose(code, reason);
+            })();
+            return this._closing;
         } else if (!this._pendingClose) {
             this._pendingClose = { code, reason };
         }

@@ -7,4 +7,6 @@ world websocket {
   export test-receive-close-reentrancy: func() -> bool;
   export test-pending-connect: func(close-early: bool, should-fail: bool) -> bool;
   export test-stream-pending-connect: func(close-early: bool, should-fail: bool) -> bool;
+  export test-pending-io: func(send: bool, should-fail: bool) -> bool;
+  export test-stream-pending-io: func(send: bool, should-fail: bool, close-kind: string) -> bool;
 }

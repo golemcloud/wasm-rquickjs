@@ -5,4 +5,6 @@ declare module 'websocket' {
   export function testReceiveCloseReentrancy(): boolean;
   export function testPendingConnect(closeEarly: boolean, shouldFail: boolean): boolean;
   export function testStreamPendingConnect(closeEarly: boolean, shouldFail: boolean): boolean;
+  export function testPendingIo(send: boolean, shouldFail: boolean): boolean;
+  export function testStreamPendingIo(send: boolean, shouldFail: boolean, closeKind: string): boolean;
 }

@@ -1,5 +1,6 @@
 use crate::common::{
-    CompiledTest, FeatureCombination, GolemPreparedComponent, TestInstance, WsSentMessage,
+    CompiledTest, FeatureCombination, GolemPreparedComponent, TestInstance, WsIoOperation,
+    WsIoReceive, WsSentMessage,
 };
 use camino::Utf8Path;
 use std::sync::atomic::Ordering;
@@ -163,4 +164,104 @@ async fn websocket_stream_pending_connect(
     #[tagged_as("websocket")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {
     pending_connect_cases(compiled, "test-stream-pending-connect").await
+}
+
+#[test]
+async fn websocket_pending_io(
+    #[tagged_as("websocket")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    let prepared = GolemPreparedComponent::new(compiled.wasm_path())?;
+    for stream in [false, true] {
+        for (send, close_kind) in [
+            (true, "close"),
+            (false, "close"),
+            (false, "abort"),
+            (false, "cancel"),
+            (false, "public-close"),
+            (false, "public-abort"),
+            (false, "public-cancel"),
+            (false, "cancel-close"),
+            (false, "cancel-text"),
+            (false, "cancel-binary"),
+        ] {
+            if !stream && close_kind != "close" {
+                continue;
+            }
+            for fail in [false, true] {
+                let case = format!("stream={stream}, send={send}, close={close_kind}, fail={fail}");
+                let mut instance = TestInstance::from_golem_prepared(&prepared).await?;
+                let control = instance.hold_ws_io(
+                    if send {
+                        WsIoOperation::Send
+                    } else {
+                        WsIoOperation::Close
+                    },
+                    fail,
+                    match close_kind {
+                        "cancel-text" => WsIoReceive::Text,
+                        "cancel-binary" => WsIoReceive::Binary,
+                        _ if !stream && send && fail => WsIoReceive::Failure,
+                        _ => WsIoReceive::Closed,
+                    },
+                );
+                let mut args = vec![Val::Bool(send), Val::Bool(fail)];
+                if stream {
+                    args.push(Val::String(close_kind.to_string()));
+                }
+                let function = if stream {
+                    "test-stream-pending-io"
+                } else {
+                    "test-pending-io"
+                };
+                let (result, output) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    instance.invoke_and_capture_output(None, function, &args),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{case}: guest could not progress during pending I/O: {:?}; stderr: {:?}",
+                        instance.read_log_messages(),
+                        instance.read_stderr()
+                    )
+                });
+                assert_eq!(result?, Some(Val::Bool(true)), "{case}: {output}");
+                assert!(control.finished.load(Ordering::SeqCst), "{case}");
+                assert_eq!(
+                    control.dropped.load(Ordering::SeqCst),
+                    1,
+                    "{case}: connection must be released before Store teardown"
+                );
+                let mut expected = if send && !fail {
+                    vec![
+                        WsSentMessage::Binary(vec![2, 3]),
+                        WsSentMessage::Text("tail".to_string()),
+                    ]
+                } else {
+                    vec![]
+                };
+                if stream || !send || !fail {
+                    expected.push(WsSentMessage::Close(
+                        Some(if stream && !close_kind.starts_with("public") {
+                            1000
+                        } else {
+                            3004
+                        }),
+                        Some(
+                            if close_kind.starts_with("public") {
+                                "first"
+                            } else if stream {
+                                if close_kind == "abort" { "aborted" } else { "" }
+                            } else {
+                                "done"
+                            }
+                            .to_string(),
+                        ),
+                    ));
+                }
+                assert_eq!(instance.read_ws_sent(), expected, "{case}");
+            }
+        }
+    }
+    Ok(())
 }

@@ -65,51 +65,52 @@ pub struct WsConnectControl {
     release: tokio::sync::Notify,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WsIoOperation {
+    Send,
+    Close,
+}
+
+#[derive(Clone, Copy)]
+pub enum WsIoReceive {
+    Closed,
+    Text,
+    Binary,
+    Failure,
+}
+
+pub struct WsIoControl {
+    pub started: AtomicBool,
+    pub finished: AtomicBool,
+    pub dropped: AtomicUsize,
+    pub operation: WsIoOperation,
+    pub fail: bool,
+    receive: WsIoReceive,
+    release: tokio::sync::Notify,
+    peer_closed: tokio::sync::Notify,
+    peer_close: Mutex<Option<ws_mock_p3::golem::websocket::client::CloseInfo>>,
+}
+
+impl WsIoControl {
+    async fn wait(&self, operation: WsIoOperation) -> bool {
+        if self.operation == operation && !self.started.swap(true, Ordering::SeqCst) {
+            self.release.notified().await;
+            self.finished.store(true, Ordering::SeqCst);
+            return self.fail;
+        }
+        false
+    }
+}
+
 impl ws_mock_p3::golem::websocket::client::Host for Host {}
 
 impl ws_mock_p3::golem::websocket::client::HostWebsocketConnection for Host {
-    async fn send(
-        &mut self,
-        _self_: Resource<WsMockConnection>,
-        message: ws_mock_p3::golem::websocket::client::Message,
-    ) -> wasmtime::Result<Result<(), ws_mock_p3::golem::websocket::client::Error>> {
-        let message = match message {
-            ws_mock_p3::golem::websocket::client::Message::Text(value) => {
-                WsSentMessage::Text(value)
-            }
-            ws_mock_p3::golem::websocket::client::Message::Binary(value) => {
-                WsSentMessage::Binary(value)
-            }
-        };
-        self.ws_sent.lock().unwrap().push(message);
-        Ok(Ok(()))
-    }
-
-    async fn close(
-        &mut self,
-        _self_: Resource<WsMockConnection>,
-        code: Option<u16>,
-        reason: Option<String>,
-    ) -> wasmtime::Result<Result<(), ws_mock_p3::golem::websocket::client::Error>> {
-        self.ws_sent
-            .lock()
-            .unwrap()
-            .push(WsSentMessage::Close(code, reason));
-        if self
-            .ws_connect
-            .as_ref()
-            .is_some_and(|control| control.fail_close)
-        {
-            return Ok(Err(ws_mock_p3::golem::websocket::client::Error::Other(
-                "close refused".to_string(),
-            )));
-        }
-        Ok(Ok(()))
-    }
-
     async fn drop(&mut self, rep: Resource<WsMockConnection>) -> wasmtime::Result<()> {
         self.table.lock().unwrap().delete(rep)?;
         if let Some(control) = &self.ws_connect {
+            control.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(control) = &self.ws_io {
             control.dropped.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
@@ -119,6 +120,74 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnection for Host {
 impl ws_mock_p3::golem::websocket::client::HostWebsocketConnectionWithStore<Host>
     for HasSelf<Host>
 {
+    async fn send(
+        store: &wasmtime::component::Accessor<Host, Self>,
+        _self_: Resource<WsMockConnection>,
+        message: ws_mock_p3::golem::websocket::client::Message,
+    ) -> wasmtime::Result<Result<(), ws_mock_p3::golem::websocket::client::Error>> {
+        let control = store.with(|mut access| access.get().ws_io.clone());
+        if let Some(control) = control
+            && control.wait(WsIoOperation::Send).await
+        {
+            return Ok(Err(
+                ws_mock_p3::golem::websocket::client::Error::SendFailure(
+                    "send refused".to_string(),
+                ),
+            ));
+        }
+        let message = match message {
+            ws_mock_p3::golem::websocket::client::Message::Text(value) => {
+                WsSentMessage::Text(value)
+            }
+            ws_mock_p3::golem::websocket::client::Message::Binary(value) => {
+                WsSentMessage::Binary(value)
+            }
+        };
+        store.with(|mut access| access.get().ws_sent.lock().unwrap().push(message));
+        Ok(Ok(()))
+    }
+
+    async fn close(
+        store: &wasmtime::component::Accessor<Host, Self>,
+        _self_: Resource<WsMockConnection>,
+        code: Option<u16>,
+        reason: Option<String>,
+    ) -> wasmtime::Result<Result<(), ws_mock_p3::golem::websocket::client::Error>> {
+        let control = store.with(|mut access| access.get().ws_io.clone());
+        let fail = match &control {
+            Some(control) => control.wait(WsIoOperation::Close).await,
+            None => false,
+        };
+        if let Some(control) = &control {
+            *control.peer_close.lock().unwrap() =
+                Some(ws_mock_p3::golem::websocket::client::CloseInfo {
+                    code: code.unwrap_or(1000),
+                    reason: reason.clone().unwrap_or_default(),
+                });
+        }
+        let fail_connect_cleanup = store.with(|mut access| {
+            let host = access.get();
+            host.ws_sent
+                .lock()
+                .unwrap()
+                .push(WsSentMessage::Close(code, reason));
+            host.ws_connect
+                .as_ref()
+                .is_some_and(|control| control.fail_close)
+        });
+        if let Some(control) = control
+            && matches!(control.receive, WsIoReceive::Closed)
+        {
+            control.peer_closed.notify_one();
+        }
+        if fail || fail_connect_cleanup {
+            return Ok(Err(ws_mock_p3::golem::websocket::client::Error::Other(
+                "close refused".to_string(),
+            )));
+        }
+        Ok(Ok(()))
+    }
+
     async fn connect(
         store: &wasmtime::component::Accessor<Host, Self>,
         _url: String,
@@ -154,7 +223,7 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnectionWithStore<Host
     }
 
     async fn receive(
-        _store: &wasmtime::component::Accessor<Host, Self>,
+        store: &wasmtime::component::Accessor<Host, Self>,
         _self_: Resource<WsMockConnection>,
     ) -> wasmtime::Result<
         Result<
@@ -162,9 +231,31 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnectionWithStore<Host
             ws_mock_p3::golem::websocket::client::Error,
         >,
     > {
-        // Keep the host import pending for one turn so receive/close ownership and
-        // cancellation paths are exercised instead of always completing inline.
-        tokio::task::yield_now().await;
+        let control = store.with(|mut access| access.get().ws_io.clone());
+        if let Some(control) = control {
+            control.peer_closed.notified().await;
+            return Ok(match control.receive {
+                WsIoReceive::Closed => Err(ws_mock_p3::golem::websocket::client::Error::Closed(
+                    control.peer_close.lock().unwrap().clone(),
+                )),
+                WsIoReceive::Text => Ok(ws_mock_p3::golem::websocket::client::Message::Text(
+                    "late message".to_string(),
+                )),
+                WsIoReceive::Binary => {
+                    Ok(ws_mock_p3::golem::websocket::client::Message::Binary(vec![
+                        8, 1,
+                    ]))
+                }
+                WsIoReceive::Failure => {
+                    Err(ws_mock_p3::golem::websocket::client::Error::ReceiveFailure(
+                        "peer vanished".to_string(),
+                    ))
+                }
+            });
+        } else {
+            // Keep receive pending for one turn to exercise receive/close ownership.
+            tokio::task::yield_now().await;
+        }
         Ok(Err(ws_mock_p3::golem::websocket::client::Error::Closed(
             None,
         )))
@@ -3821,6 +3912,7 @@ impl TestInstance {
             log_messages: Arc::new(Mutex::new(Vec::new())),
             ws_sent: Arc::new(Mutex::new(Vec::new())),
             ws_connect: None,
+            ws_io: None,
             #[cfg(feature = "use-golem-wasmtime")]
             io_ctx: Arc::new(Mutex::new(io_ctx)),
             golem_spans: golem_spans.clone(),
@@ -3986,6 +4078,27 @@ impl TestInstance {
             ..Default::default()
         });
         self.store.data_mut().ws_connect = Some(control.clone());
+        control
+    }
+
+    pub fn hold_ws_io(
+        &mut self,
+        operation: WsIoOperation,
+        fail: bool,
+        receive: WsIoReceive,
+    ) -> Arc<WsIoControl> {
+        let control = Arc::new(WsIoControl {
+            operation,
+            fail,
+            receive,
+            started: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            dropped: AtomicUsize::new(0),
+            release: tokio::sync::Notify::new(),
+            peer_closed: tokio::sync::Notify::new(),
+            peer_close: Mutex::new(None),
+        });
+        self.store.data_mut().ws_io = Some(control.clone());
         control
     }
 
@@ -4594,6 +4707,7 @@ pub struct Host {
     pub log_messages: Arc<Mutex<Vec<(LogLevel, String, String)>>>,
     pub ws_sent: Arc<Mutex<Vec<WsSentMessage>>>,
     pub ws_connect: Option<Arc<WsConnectControl>>,
+    pub ws_io: Option<Arc<WsIoControl>>,
     #[cfg(feature = "use-golem-wasmtime")]
     pub io_ctx: Arc<Mutex<wasmtime_wasi::IoCtx>>,
     pub golem_spans: Option<Arc<Mutex<Vec<GolemSpan>>>>,
@@ -4721,6 +4835,26 @@ fn add_wasi_logging_mock(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                 assert!(control.started.load(Ordering::SeqCst));
                 assert!(!control.finished.load(Ordering::SeqCst));
                 control.release.notify_one();
+            }
+            if message == "websocket-pending-io: release" {
+                let control = ctx
+                    .data()
+                    .ws_io
+                    .as_ref()
+                    .expect("pending I/O was not configured");
+                assert!(control.started.load(Ordering::SeqCst));
+                assert!(!control.finished.load(Ordering::SeqCst));
+                control.release.notify_one();
+            }
+            if message == "websocket-pending-io: release-receive" {
+                let control = ctx
+                    .data()
+                    .ws_io
+                    .as_ref()
+                    .expect("pending I/O was not configured");
+                assert!(control.finished.load(Ordering::SeqCst));
+                assert_eq!(control.dropped.load(Ordering::SeqCst), 0);
+                control.peer_closed.notify_one();
             }
             ctx.data_mut()
                 .log_messages
