@@ -286,14 +286,14 @@ pub fn use_local_golem_websocket(root: &Utf8Path) -> anyhow::Result<()> {
     let contents = fs::read_to_string(&manifest)?;
     let remote_patch = concat!(
         "golem-websocket = { git = \"https://github.com/golemcloud/wasm-rquickjs\", ",
-        "branch = \"gol804-websocket-current-generator\" }"
+        "rev = \"b2a3bc1eaa7132898def694873b416aa71352eb3\" }"
     );
     let local_crate = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/golem-websocket");
     let local_patch = format!("golem-websocket = {{ path = \"{local_crate}\" }}");
     let updated = contents.replace(remote_patch, &local_patch);
     anyhow::ensure!(
         updated != contents,
-        "generated Cargo.toml did not contain the expected golem-websocket branch patch"
+        "generated Cargo.toml did not contain the expected golem-websocket revision patch"
     );
     fs::write(manifest, updated)?;
     // The copied skeleton lockfile still identifies the bridge by its Git source.

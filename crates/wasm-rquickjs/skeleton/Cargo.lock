@@ -1115,7 +1115,7 @@ dependencies = [
 [[package]]
 name = "golem-websocket"
 version = "0.0.3"
-source = "git+https://github.com/golemcloud/wasm-rquickjs?branch=gol804-websocket-current-generator#da9ee6aa8943533547090e58954db4f7fb124580"
+source = "git+https://github.com/golemcloud/wasm-rquickjs?rev=b2a3bc1eaa7132898def694873b416aa71352eb3#b2a3bc1eaa7132898def694873b416aa71352eb3"
 dependencies = [
  "wit-bindgen 0.58.0",
 ]
