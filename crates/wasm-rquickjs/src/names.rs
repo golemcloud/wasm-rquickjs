@@ -7,7 +7,7 @@
 //! snapshot. One table therefore serves every application built from the same template and
 //! optimizer.
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use wasm_encoder::Encode;
@@ -46,22 +46,27 @@ impl NameTable {
             // from the snapshot, so they vary with the application source; they do not
             // define functions. Custom sections are metadata, including names.
             match &payload {
-                Payload::Version { encoding, .. } => {
+                Payload::Version { num, encoding, .. } => {
                     structure.update(&[match encoding {
                         Encoding::Module => 1,
                         Encoding::Component => 2,
                     }]);
+                    structure.update(&num.to_le_bytes());
                 }
                 Payload::End(_) => {
                     structure.update(&[3]);
                 }
+                // Nested modules and components are hashed through their own payloads, and
+                // the code section once through its `CodeSectionStart` range.
                 Payload::ModuleSection { .. }
                 | Payload::ComponentSection { .. }
+                | Payload::CodeSectionEntry(_)
                 | Payload::CustomSection(_) => {}
                 _ => {
-                    if let Some((id, range)) = payload.as_section()
-                        && !(core.is_some() && matches!(id, 5 | 6 | 11 | 12))
-                    {
+                    let Some((id, range)) = payload.as_section() else {
+                        bail!("unexpected Wasm payload without a section");
+                    };
+                    if !(core.is_some() && matches!(id, 5 | 6 | 11 | 12)) {
                         structure.update(&[4, id]);
                         structure.update(blake3::hash(&wasm[range]).as_bytes());
                     }
@@ -431,6 +436,108 @@ mod tests {
                 .to_string()
                 .contains("out of range")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_change_of_each_hashed_section_and_accepts_snapshot_only_changes()
+    -> anyhow::Result<()> {
+        let module = |body: &str| format!("(component (core module {body}))");
+        let base = |name: &str, extra: &str| {
+            format!(
+                r#"(type (func)) (type (func (result i32))) (import "m" "f" (func)) (table 1 funcref) (memory 1)
+                (global (mut i32) (i32.const 0)) (func {name} (export "a") nop) (func data.drop 0)
+                (elem (i32.const 0) func 1) (data (i32.const 0) "x") {extra}"#
+            )
+        };
+        let named = wat::parse_str(module(&base("$a", "")))?;
+        let table = serde_json::to_vec(&NameTable::read(&named)?)?;
+        let digest = blake3::hash(&table);
+        let frames = ["0:1".into()];
+        assert_eq!(
+            resolve(
+                &wat::parse_str(module(&base("", "")))?,
+                &table,
+                digest,
+                &frames
+            )?,
+            ["0:1 a"]
+        );
+
+        let replace = |from: &str, to: &str| module(&base("", "").replacen(from, to, 1));
+        for (changed, error) in [
+            (
+                replace("(result i32)", "(result i64)"),
+                "function index space mismatch",
+            ),
+            (
+                replace(r#"(import "m" "f""#, r#"(import "m" "g""#),
+                "function index space mismatch",
+            ),
+            (
+                replace("(table 1 funcref)", "(table 2 funcref)"),
+                "component structure mismatch",
+            ),
+            (
+                replace(r#"(export "a")"#, r#"(export "b")"#),
+                "component structure mismatch",
+            ),
+            (
+                replace(
+                    "(elem (i32.const 0)",
+                    "(elem (i32.const 0) func 1) (elem (i32.const 0)",
+                ),
+                "component structure mismatch",
+            ),
+            (
+                replace("nop)", "unreachable)"),
+                "code-section hash mismatch",
+            ),
+        ] {
+            let message = resolve(&wat::parse_str(&changed)?, &table, digest, &frames)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(error), "{changed}: {message}");
+        }
+
+        // Wizer writes these sections from each snapshot; custom sections are metadata.
+        for changed in [
+            replace("(memory 1)", "(memory 4)"),
+            replace("(i32.const 0))", "(i32.const 9))"),
+            replace(r#""x")"#, r#""yz") (data (i32.const 8) "w")"#),
+            replace(r#""x")"#, r#""x") (@custom "other" "z")"#),
+        ] {
+            assert_eq!(
+                resolve(&wat::parse_str(&changed)?, &table, digest, &frames)?,
+                ["0:1 a"],
+                "{changed}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strips_nested_names_across_section_length_encoding_boundaries() -> anyhow::Result<()> {
+        // Function names of 200 and 20,000 bytes make the length of the module section and of
+        // both enclosing component sections two and three LEB128 bytes; stripped, they take one.
+        for length in [200, 20_000] {
+            let component = |name: &str| {
+                format!(
+                    r#"(component (core module (func (export "e") unreachable))
+                    (component (core module (func {name} unreachable))
+                    (component (core module (func {name} nop)))) (@custom "tail" "t"))"#
+                )
+            };
+            let named = wat::parse_str(component(&format!("${}", "n".repeat(length))))?;
+            let expected = wat::parse_str(component(""))?;
+            let stripped = strip_core_names(&named)?;
+            assert!(named.len() > expected.len() + 2 * length);
+            assert_eq!(stripped, expected, "name length {length}");
+            wasmparser_encoder::Validator::new_with_features(
+                WasmFeatures::default() | WasmFeatures::CM_ASYNC,
+            )
+            .validate_all(&stripped)?;
+        }
         Ok(())
     }
 
