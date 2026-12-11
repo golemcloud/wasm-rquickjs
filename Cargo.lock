@@ -3436,6 +3436,7 @@ name = "wasm-rquickjs"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "bytes",
  "camino",
  "camino-tempfile",
@@ -3446,6 +3447,8 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rand 0.10.1",
+ "serde",
+ "serde_json",
  "syn 2.0.117",
  "tokio",
  "toml_edit",
@@ -3455,6 +3458,7 @@ dependencies = [
  "wasmtime-wasi",
  "wasmtime-wasi-http",
  "wasmtime-wizer",
+ "wat",
  "wit-bindgen-core 0.58.0",
  "wit-encoder",
  "wit-parser 0.251.0",

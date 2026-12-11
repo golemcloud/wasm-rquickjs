@@ -254,6 +254,23 @@ Before instrumentation, the optimizer re-encodes the unchanged template to
 compact padded instruction encodings, as slot injection does. Source text is
 not part of those instrumented bytes or their native compilation cache key.
 
+`optimize --strip-core-names` (or `OptimizeOptions.strip_core_names`) removes
+core Wasm `name` sections from the snapshot. It is off by default and does not
+remove component names or change JavaScript stack traces. To publish symbols,
+run `extract-names --input named.wasm --output names.json` on the named output
+of the same build path, not on the input template, and record the printed BLAKE3
+digest in the release metadata. Library callers use `wasm_rquickjs::names`
+(the `names` feature). Before decoding, independently verify that `app.wasm` is
+the exact artifact that trapped and obtain its expected table digest from
+trusted release metadata. `decode-names --input app.wasm --table
+names.json --table-digest DIGEST 1:7312` checks that digest, the ordered component
+structure, module code, and function index spaces. Structure excludes custom
+sections and the core memory, global, data count and data sections, which Wizer
+writes from each snapshot, so one table serves every application built from the
+same template and optimizer. The decoder leaves unknown indexes unchanged. The
+index before the colon is the embedded core-module ordinal, not the position of
+the frame in the stack.
+
 Library callers can set `OptimizeOptions.sources`, supply their shared Wasmtime
 configuration in `engine_config`, and opt into native compilation caching through
 `cache_config`. The returned `OptimizeResult.compilation_cache` reports per-build

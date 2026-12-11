@@ -121,6 +121,9 @@ pub struct OptimizeOptions<'a> {
     /// even when parallel builds share the same directory. Wasmtime owns keys,
     /// artifact validation, atomic writes and eviction.
     pub cache_config: Option<&'a CacheConfig>,
+    /// Remove core WebAssembly `name` sections after taking the snapshot.
+    /// Component names and all other metadata are retained.
+    pub strip_core_names: bool,
 }
 
 /// Native compilation cache activity for one optimization, not elapsed-time inference.
@@ -388,6 +391,12 @@ pub async fn optimize_component_with_options(
         Some(diagnostic) => error.context(diagnostic),
         None => error,
     })?;
+
+    let optimized = if options.strip_core_names {
+        crate::names::strip_core_names(&optimized)?
+    } else {
+        optimized
+    };
 
     eprintln!("Writing pre-initialized component to {output}...");
     std::fs::write(output.as_std_path(), &optimized)
