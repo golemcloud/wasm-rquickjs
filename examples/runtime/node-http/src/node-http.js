@@ -123,6 +123,21 @@ export async function httpBufferedRequestFin(testCase) {
 // Public stream operations only: the fixture never completes the pending body. The control
 // round trip gives its next read time to become pending without using a timer for synchronization.
 export async function httpResponseCancellation(port, testCase) {
+    if (testCase === 20) {
+        const abort = new AbortController();
+        const reason = new Error('already cancelled');
+        abort.abort(reason);
+        return new Promise(resolve => {
+            const errors = [];
+            const request = http.get(`http://localhost:${port}/pending-response-body`, {
+                signal: abort.signal,
+            });
+            request.on('error', error => errors.push(error));
+            request.on('close', () => resolve(request.destroyed && errors.length === 1
+                && errors[0].name === 'AbortError' && errors[0].code === 'ABORT_ERR'
+                && errors[0].cause === reason));
+        });
+    }
     const control = (path) => new Promise((resolve, reject) => {
         http.get(`http://localhost:${port}/${path}`, res => {
             res.on('error', reject);
@@ -132,16 +147,19 @@ export async function httpResponseCancellation(port, testCase) {
     });
     let request;
     const requestErrors = [];
+    const abort = new AbortController();
     const bufferedEof = [12, 13, 17].includes(testCase);
     const backpressure = testCase >= 14 && testCase <= 16;
     const noErrorListener = testCase >= 9 && testCase <= 11;
-    const path = testCase === 6 ? 'finite-response-body'
+    const path = testCase === 6 || testCase === 19 ? 'finite-response-body'
         : bufferedEof ? 'finite-keepalive-response-body'
         : backpressure ? 'backpressure-response-body'
         : testCase === 7 ? 'truncated-response-body'
         : testCase === 8 ? 'empty-response-body' : 'pending-response-body';
     const response = await new Promise(resolve => {
-        request = http.get(`http://localhost:${port}/${path}`, resolve);
+        request = http.get(`http://localhost:${port}/${path}`, {
+            signal: testCase === 18 || testCase === 19 ? abort.signal : undefined,
+        }, resolve);
         request.on('error', error => requestErrors.push(error));
     });
     let closes = 0;
@@ -168,9 +186,10 @@ export async function httpResponseCancellation(port, testCase) {
         return closes === 1 && response.complete && errors.length === 0
             && ends === (testCase === 17 ? 0 : 1) && aborts === (testCase === 17 ? 1 : 0);
     }
-    if (testCase >= 6 && testCase <= 8) {
+    if (testCase >= 6 && testCase <= 8 || testCase === 19) {
         response.on('data', chunk => { chunks += chunk.toString(); });
         await closed;
+        if (testCase === 19) abort.abort(new Error('after completed body'));
         response.destroy();
         request.destroy();
         await control('response-body-released');
@@ -181,7 +200,7 @@ export async function httpResponseCancellation(port, testCase) {
         }
         return closes === 1 && ends === 1 && response.complete && errors.length === 0
             && aborts === 0 && requestErrors.length === 0
-            && chunks === (testCase === 6 ? 'first chunksecond chunk' : '');
+            && chunks === (testCase === 6 || testCase === 19 ? 'first chunksecond chunk' : '');
     }
     if (backpressure) {
         response.read(0);
@@ -203,6 +222,7 @@ export async function httpResponseCancellation(port, testCase) {
             case 2: case 10: case 16: request.destroy(); break;
             case 3: case 11: response.destroy(reason); break;
             case 4: request.destroy(reason); break;
+            case 18: abort.abort(reason); break;
         }
     }
     // Repeated cancellation must not emit duplicate terminal events or release resources twice.
@@ -215,11 +235,13 @@ export async function httpResponseCancellation(port, testCase) {
     await control('response-body-released');
     console.log(JSON.stringify({testCase, closes, ends, chunks, errors: errors.map(e => e.message)}));
     const suppliedError = [3, 4, 11].includes(testCase);
-    const reset = [1, 2, 4, 9, 10, 15, 16].includes(testCase);
+    const reset = [1, 2, 4, 9, 10, 15, 16, 18].includes(testCase);
     return closes === 1 && ends === 0 && aborts === 1 && response.destroyed && !response.complete
         && chunks === (testCase === 5 || backpressure ? '' : 'first chunk')
-        && requestErrors.length === (suppliedError ? 1 : 0)
+        && requestErrors.length === (suppliedError || testCase === 18 ? 1 : 0)
         && (!suppliedError || requestErrors[0] === reason)
+        && (testCase !== 18 || requestErrors[0].name === 'AbortError'
+            && requestErrors[0].code === 'ABORT_ERR' && requestErrors[0].cause === reason)
         && errors.length === (noErrorListener || !reset && testCase !== 3 ? 0 : 1)
         && (testCase !== 3 || errors[0] === reason)
         && (!reset || response.errored?.code === 'ECONNRESET')

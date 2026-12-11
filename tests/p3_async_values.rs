@@ -1469,57 +1469,278 @@ fn p3_unused_imported_future_does_not_retain_guest_tasks() {
 
 #[test]
 fn p3_future_readers_start_on_observation_and_support_forwarding() {
-    let temp = Utf8TempDir::new().expect("temp dir");
-    let wasm = generate_and_build(&temp, "async-values", "async_values").expect("generate + build");
-    block_on_with_timeout(120, async {
-        let engine = engine()?;
-        let component = Component::from_file(&engine, wasm)?;
-        let linker = base_linker(&engine)?;
-        for (mode, expected) in [(0, 42), (1, 17), (2, 257)] {
-            let mut store = new_store(&engine);
-            let bindings = AsyncValues::instantiate_async(&mut store, &component, &linker).await?;
-            let reads = Arc::new(AtomicUsize::new(0));
-            let (tx, rx) = oneshot::channel();
-            let reader = FutureReader::new(
-                &mut store,
-                ObservedFutureProducer {
-                    inner: OneshotProducer::new(rx),
-                    reads: reads.clone(),
-                },
-            )?;
-            let pending = if mode == 0 {
-                Some(tx)
-            } else {
-                tx.send(17).expect("future receiver");
-                None
-            };
-            store
-                .run_concurrent(async move |accessor| -> Result<()> {
-                    let reader = bindings.call_inspect_future(accessor, mode, reader).await?;
+    for post_return in [false, true] {
+        let temp = Utf8TempDir::new().expect("temp dir");
+        let features = if post_return {
+            "p3,crypto,zlib,encoding,post-return-drain"
+        } else {
+            "p3,crypto,zlib,encoding"
+        };
+        let wasm =
+            generate_and_build_with_features(&temp, "async-values", "async_values", features)
+                .expect("generate + build");
+        block_on_with_timeout(120, async {
+            let engine = engine()?;
+            let component = Component::from_file(&engine, wasm)?;
+            let linker = base_linker(&engine)?;
+            for (mode, expected) in [
+                (0, 42),
+                (1, 17),
+                (2, 257),
+                (3, 42),
+                (4, 257),
+                (5, 17),
+                (6, 42),
+                (8, 42),
+                (9, 42),
+                (10, 42),
+                (11, 42),
+                (12, 0),
+                (13, 42),
+            ] {
+                if (mode == 10 && !post_return) || (mode == 13 && post_return) {
+                    continue;
+                }
+                let mut store = new_store(&engine);
+                let instance = linker.instantiate_async(&mut store, &component).await?;
+                let bindings = AsyncValues::new(&mut store, &instance)?;
+                let unowned_gate = instance
+                    .get_func(&mut store, "schedule-unowned-gate")
+                    .unwrap();
+                let reads = Arc::new(AtomicUsize::new(0));
+                let (tx, rx) = oneshot::channel();
+                let reader = FutureReader::new(
+                    &mut store,
+                    ObservedFutureProducer {
+                        inner: OneshotProducer::new(rx),
+                        reads: reads.clone(),
+                    },
+                )?;
+                if mode == 12 {
+                    assert!(
+                        bindings
+                            .call_inspect_future_sync(&mut store, reader)
+                            .await?,
+                        "runtime-owner weak marking must fail"
+                    );
+                    continue;
+                }
+                let mut pending = if matches!(mode, 0 | 3 | 6 | 8 | 9 | 10 | 11 | 13) {
+                    Some(tx)
+                } else {
+                    tx.send(17).expect("future receiver");
+                    None
+                };
+                let background = if matches!(mode, 8..=10) {
+                    let (reached_tx, reached_rx) = oneshot::channel();
+                    let (release_tx, release_rx) = oneshot::channel();
+                    let (notified_tx, notified_rx) = oneshot::channel();
+                    store.data_mut().export_gates.push(Some(ExportGate {
+                        reached: reached_tx,
+                        release: release_rx,
+                    }));
+                    store.data_mut().cleanup_notification = Some(notified_tx);
+                    Some((reached_rx, release_tx, notified_rx, pending.take().unwrap()))
+                } else {
+                    None
+                };
+                let adoption = if matches!(mode, 11 | 13) {
+                    let (a_tx, a_rx) = oneshot::channel();
+                    let (b_tx, b_rx) = oneshot::channel();
+                    let (release_a, wait_a) = oneshot::channel();
+                    let (release_b, wait_b) = oneshot::channel();
+                    let (notified_tx, notified_rx) = oneshot::channel();
+                    store.data_mut().export_gates = vec![
+                        Some(ExportGate {
+                            reached: a_tx,
+                            release: wait_a,
+                        }),
+                        Some(ExportGate {
+                            reached: b_tx,
+                            release: wait_b,
+                        }),
+                    ];
+                    store.data_mut().cleanup_notification = Some(notified_tx);
+                    Some((
+                        a_rx,
+                        b_rx,
+                        release_a,
+                        release_b,
+                        notified_rx,
+                        pending.take().unwrap(),
+                    ))
+                } else {
+                    None
+                };
+                let execution = store.run_concurrent(async move |accessor| -> Result<()> {
+                    let mut background = background;
+                    if adoption.is_some() {
+                        unowned_gate
+                            .call_concurrent(accessor, &[wasmtime::component::Val::U8(0)], &mut [])
+                            .await?;
+                    }
+                    if mode == 13 {
+                        let (a, b, release_a, release_b, notified, signal) = adoption.unwrap();
+                        let call =
+                            Box::pin(bindings.call_inspect_weak_before_return(accessor, reader));
+                        match futures::future::select(call, a).await {
+                            futures::future::Either::Left(_) => {
+                                panic!("the export returned before its adopted gate finished");
+                            }
+                            futures::future::Either::Right((reached, call)) => {
+                                reached?;
+                                drop(call);
+                            }
+                        }
+                        unowned_gate
+                            .call_concurrent(accessor, &[wasmtime::component::Val::U8(1)], &mut [])
+                            .await?;
+                        b.await?;
+                        release_a
+                            .send(())
+                            .expect("cancelled drain lost its first gate");
+                        bindings.call_read_checkpoint_count(accessor).await?;
+                        signal
+                            .send(71)
+                            .expect("cancelled drain closed its weak reader early");
+                        notified.await?;
+                        release_b
+                            .send(())
+                            .expect("cancelled drain lost its second gate");
+                        futures::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+                        return Ok(());
+                    }
+                    if mode == 10 {
+                        bindings.call_schedule_cleanup(accessor, 0, 0).await?;
+                        let background = background.as_mut().unwrap();
+                        (&mut background.0).await?;
+                    }
+                    let reader = bindings
+                        .call_inspect_future(
+                            accessor,
+                            if matches!(mode, 10 | 11) { 3 } else { mode },
+                            reader,
+                        )
+                        .await?;
                     let (tx, rx) = oneshot::channel();
                     accessor.with(|access| reader.pipe(access, OneshotConsumer::new(tx)))?;
                     assert_eq!(rx.await?, expected);
+                    if let Some((a, b, release_a, release_b, notified, signal)) = adoption {
+                        a.await?;
+                        unowned_gate
+                            .call_concurrent(accessor, &[wasmtime::component::Val::U8(1)], &mut [])
+                            .await?;
+                        b.await?;
+                        release_a.send(()).expect("first adoption disappeared");
+                        bindings.call_read_checkpoint_count(accessor).await?;
+                        signal
+                            .send(71)
+                            .expect("second adoption lost its weak observer");
+                        notified.await?;
+                        release_b.send(()).expect("second adoption disappeared");
+                    }
+                    if let Some((reached, release, notified, mut signal)) = background {
+                        if mode != 10 {
+                            reached.await?;
+                        }
+                        if mode == 9 {
+                            let reader = accessor.with(|mut access| {
+                                FutureReader::new(
+                                    &mut access,
+                                    OneshotProducer::new(oneshot::channel().1),
+                                )
+                            })?;
+                            let reader = bindings.call_inspect_future(accessor, 7, reader).await?;
+                            let (tx, rx) = oneshot::channel();
+                            accessor
+                                .with(|access| reader.pipe(access, OneshotConsumer::new(tx)))?;
+                            assert_eq!(
+                                rx.await?,
+                                43,
+                                "a live sibling must not observe another owner's weak future"
+                            );
+                        }
+                        if mode == 10 {
+                            signal.cancellation().await;
+                            release
+                                .send(())
+                                .expect("busy sibling ended before weak cleanup");
+                            notified.await?;
+                        } else {
+                            signal
+                                .send(71)
+                                .expect("background work lost its weak observer");
+                            notified.await?;
+                            release.send(()).expect("background gate disappeared");
+                        }
+                    }
                     tokio::time::timeout(
                         Duration::from_secs(30),
                         futures::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)),
                     )
                     .await
                     .expect("an unused future must not retain the guest task");
+                    if mode == 6 {
+                        let reader = accessor.with(|mut access| {
+                            FutureReader::new(
+                                &mut access,
+                                OneshotProducer::new(oneshot::channel().1),
+                            )
+                        })?;
+                        let reader = bindings.call_inspect_future(accessor, 7, reader).await?;
+                        let (tx, rx) = oneshot::channel();
+                        accessor.with(|access| reader.pipe(access, OneshotConsumer::new(tx)))?;
+                        assert_eq!(
+                            rx.await?,
+                            43,
+                            "a finished owner's weak future must refuse observation"
+                        );
+                        futures::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+                    }
                     Ok(())
-                })
-                .await??;
-            if mode == 0 {
-                assert_eq!(reads.load(Ordering::SeqCst), 0, "unused future was read");
-            } else {
-                assert!(
-                    reads.load(Ordering::SeqCst) > 0,
-                    "observed future was not read"
-                );
+                });
+                let execution = tokio::time::timeout(Duration::from_secs(45), execution).await;
+                if execution.is_err() {
+                    panic!(
+                        "mode {mode}: {}",
+                        String::from_utf8_lossy(&store.data().stderr.contents())
+                    );
+                }
+                execution.unwrap()??;
+                if mode == 0 {
+                    assert_eq!(reads.load(Ordering::SeqCst), 0, "unused future was read");
+                } else if matches!(mode, 3 | 6) {
+                    assert_eq!(store.data().nested_cleanup_calls, 0);
+                    if mode == 6 {
+                        assert_eq!(
+                            reads.load(Ordering::SeqCst),
+                            0,
+                            "marked unobserved future was read"
+                        );
+                    }
+                    assert!(
+                        pending.unwrap().send(71).is_err(),
+                        "settlement must drop the weak reader without delivering its callback"
+                    );
+                    continue;
+                } else {
+                    if matches!(mode, 8 | 9 | 10 | 11 | 13) {
+                        assert_eq!(
+                            store.data().nested_cleanup_calls,
+                            1,
+                            "background work did not receive exactly one signal"
+                        );
+                    }
+                    assert!(
+                        reads.load(Ordering::SeqCst) > 0,
+                        "observed future was not read"
+                    );
+                }
+                drop(pending);
             }
-            drop(pending);
-        }
-        Ok::<(), anyhow::Error>(())
-    });
+            Ok::<(), anyhow::Error>(())
+        });
+    }
 }
 
 struct ObservedFutureProducer {

@@ -7,6 +7,32 @@ use test_r::{test, test_dep};
 use wasmtime::component::Val;
 
 async fn response_cancellation(compiled: &CompiledTest, test_case: u8) -> anyhow::Result<()> {
+    if test_case == 20 {
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+        let args = [Val::U16(listener.local_addr()?.port()), Val::U8(test_case)];
+        let invocation = invoke_and_capture_output(
+            compiled.wasm_path(),
+            None,
+            "http-response-cancellation",
+            &args,
+        );
+        let (result, output) = tokio::select! {
+            accepted = listener.accept() => {
+                anyhow::bail!("a pre-aborted request connected: {accepted:?}");
+            }
+            completed = tokio::time::timeout(std::time::Duration::from_secs(30), invocation) => {
+                completed?
+            }
+        };
+        assert_eq!(result?, Some(Val::Bool(true)), "case {test_case}: {output}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "a pre-aborted request must not connect after completing"
+        );
+        return Ok(());
+    }
     let (port, _server, mut events) = start_response_body_abort_test_server().await;
     let args = [Val::U16(port), Val::U8(test_case)];
     let invocation = invoke_and_capture_output(
@@ -158,7 +184,10 @@ async fn node_http_response_cancellation_destroy(
 async fn node_http_response_cancellation_abort_request(
     #[tagged_as("node_http")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {
-    response_cancellation(compiled, 1).await
+    for test_case in [1, 18, 19, 20] {
+        response_cancellation(compiled, test_case).await?;
+    }
+    Ok(())
 }
 
 #[test]
