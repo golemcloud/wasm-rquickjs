@@ -43,16 +43,16 @@ pub mod native_module {
     pub use super::WsConnection;
 
     #[rquickjs::function]
-    pub fn ws_connect(
+    pub async fn ws_connect(
         ctx: rquickjs::Ctx<'_>,
         url: String,
         protocols: Vec<String>,
     ) -> rquickjs::Result<super::WsConnection> {
-        super::ws_connect_impl(&ctx, url, protocols)
+        super::ws_connect_impl(&ctx, url, protocols).await
     }
 }
 
-fn ws_connect_impl(
+async fn ws_connect_impl(
     ctx: &Ctx<'_>,
     url: String,
     protocols: Vec<String>,
@@ -67,7 +67,7 @@ fn ws_connect_impl(
         )])
     };
 
-    match WebsocketConnection::connect(&url, headers.as_deref(), None) {
+    match WebsocketConnection::connect(url, headers, None).await {
         Ok(conn) => Ok(WsConnection {
             inner: RefCell::new(Some(Rc::new(conn))),
         }),
@@ -95,23 +95,33 @@ impl WsConnection {
         ))
     }
 
-    pub fn send_text(&self, ctx: Ctx<'_>, data: String) -> rquickjs::Result<()> {
-        let inner = self.inner.borrow();
-        let conn = inner
+    pub async fn send_text(&self, ctx: Ctx<'_>, data: String) -> rquickjs::Result<()> {
+        let conn = self
+            .inner
+            .borrow()
             .as_ref()
+            .cloned()
             .ok_or_else(|| Exception::throw_message(&ctx, "WebSocket is closed"))?;
-        conn.send(&Message::Text(data))
+        conn.send(Message::Text(data))
+            .await
             .map_err(|e| Exception::throw_message(&ctx, &format!("WebSocket send failed: {e:?}")))
     }
 
-    pub fn send_binary(&self, ctx: Ctx<'_>, data: TypedArray<'_, u8>) -> rquickjs::Result<()> {
+    pub async fn send_binary(
+        &self,
+        ctx: Ctx<'_>,
+        data: TypedArray<'_, u8>,
+    ) -> rquickjs::Result<()> {
         let data = crate::wrappers::copy_typed_array_bytes(&data)
             .ok_or_else(|| Exception::throw_message(&ctx, "WebSocket data buffer is detached"))?;
-        let inner = self.inner.borrow();
-        let conn = inner
+        let conn = self
+            .inner
+            .borrow()
             .as_ref()
+            .cloned()
             .ok_or_else(|| Exception::throw_message(&ctx, "WebSocket is closed"))?;
-        conn.send(&Message::Binary(data))
+        conn.send(Message::Binary(data))
+            .await
             .map_err(|e| Exception::throw_message(&ctx, &format!("WebSocket send failed: {e:?}")))
     }
 
@@ -135,14 +145,13 @@ impl WsConnection {
         }
     }
 
-    pub fn close(
+    pub async fn close(
         &self,
         ctx: Ctx<'_>,
         code: rquickjs::Value<'_>,
         reason: rquickjs::Value<'_>,
     ) -> rquickjs::Result<()> {
-        let mut inner = self.inner.borrow_mut();
-        let conn = match inner.take() {
+        let conn = match self.inner.borrow_mut().take() {
             Some(c) => c,
             None => return Ok(()),
         };
@@ -161,7 +170,8 @@ impl WsConnection {
                 .map(|s| s.to_string().unwrap_or_default())
         };
 
-        conn.close(code_opt, reason_opt.as_deref())
+        conn.close(code_opt, reason_opt)
+            .await
             .map_err(|e| Exception::throw_message(&ctx, &format!("WebSocket close failed: {e:?}")))
     }
 }

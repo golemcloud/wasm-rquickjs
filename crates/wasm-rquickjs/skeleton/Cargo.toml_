@@ -213,5 +213,5 @@ rquickjs = { git = "https://github.com/golemcloud/rquickjs", branch = "v0.14.0-p
 rquickjs-core = { git = "https://github.com/golemcloud/rquickjs", branch = "v0.14.0-patched" }
 rquickjs-macro = { git = "https://github.com/golemcloud/rquickjs", branch = "v0.14.0-patched" }
 rquickjs-sys = { git = "https://github.com/golemcloud/rquickjs", branch = "v0.14.0-patched" }
-# The bridge includes the Preview 3 receive signatures and reconstruction policy.
-golem-websocket = { git = "https://github.com/golemcloud/wasm-rquickjs", branch = "gol804-websocket-current-generator" }
+# The bridge includes the asynchronous Preview 3 operations and reconstruction policy.
+golem-websocket = { git = "https://github.com/golemcloud/wasm-rquickjs", rev = "b2a3bc1eaa7132898def694873b416aa71352eb3" }
