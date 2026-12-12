@@ -567,6 +567,34 @@ fn p3_sync_export_awaits_a_returned_promise() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A synchronous first export initializes a module whose top-level `await` needs only
+/// `process.nextTick`, which runs outside the QuickJS job queue but needs no host result.
+#[test]
+fn p3_sync_first_export_initializes_next_tick_module() -> anyhow::Result<()> {
+    let temp = Utf8TempDir::new()?;
+    write_fixture(
+        temp.path(),
+        indoc! {r#"
+            package bug:p3-sync-next-tick;
+
+            world p3-sync-next-tick {
+              export run: func() -> string;
+            }
+        "#},
+        indoc! {r#"
+            let ticked = 'pending';
+            await new Promise(resolve => process.nextTick(() => { ticked = 'ticked'; resolve(); }));
+            await null;
+            export function run() { return ticked; }
+        "#},
+    )?;
+
+    generate_p3(temp.path())?;
+    let wasm_path = build_p3(temp.path(), "p3_sync_next_tick")?;
+    assert_eq!(run_p3_string_export(&wasm_path, "run")?, "ticked");
+    Ok(())
+}
+
 /// Plugs the exports of `provider` into the matching imports of `socket`.
 fn compose_provider(
     socket: &Utf8Path,

@@ -159,6 +159,7 @@ pub struct OptimizeResult {
 /// The standard initializer must finish within 30 seconds, including its async
 /// work and drain. The limit excludes compilation, instantiation and snapshot
 /// extraction.
+/// Call it inside a Tokio runtime; the runtime needs no timer driver.
 /// Unmarked components retain legacy host services with a warning; rebuild old
 /// templates to enable deterministic pre-initialization safely.
 pub async fn optimize_component(
@@ -456,7 +457,9 @@ async fn initialize_with_deadline<
     let engine = store.engine().clone();
     let deadline = std::time::Instant::now() + INITIALIZATION_TIMEOUT;
     let (stop, stopped) = std::sync::mpsc::channel();
-    // A Tokio timer cannot interrupt a guest that never hands control back to Tokio.
+    let (expire, mut expired) = tokio::sync::oneshot::channel::<()>();
+    // A thread rather than a Tokio timer: the epoch interrupts a guest that never yields, the
+    // channel ends a wait for host work, and the caller's runtime needs no timer driver.
     let thread = std::thread::Builder::new()
         .name("wizer-deadline".into())
         .spawn(move || {
@@ -464,6 +467,7 @@ async fn initialize_with_deadline<
                 == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             {
                 engine.increment_epoch();
+                let _ = expire.send(());
             }
         })
         .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
@@ -472,23 +476,32 @@ async fn initialize_with_deadline<
     // WASI HTTP's generated bindings trace arguments, including URL queries.
     // Scope the dispatcher to polling this initializer; keep guest stderr and
     // leave the calling application's subscriber alone.
-    let initialize = initializer
-        .call_async(&mut *store, params)
-        .with_subscriber(tracing::Dispatch::none());
-    let result = tokio::time::timeout_at(deadline.into(), initialize).await;
+    let result = {
+        let initialize = initializer
+            .call_async(&mut *store, params)
+            .with_subscriber(tracing::Dispatch::none());
+        let mut initialize = std::pin::pin!(initialize);
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(result) = initialize.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Some(result));
+            }
+            std::pin::Pin::new(&mut expired).poll(cx).map(|_| None)
+        })
+        .await
+    };
     drop(watchdog);
     store.set_epoch_deadline(u64::MAX);
 
     match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error))
+        Some(Ok(())) => Ok(()),
+        Some(Err(error))
             if error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::AsyncDeadlock) =>
         {
             Err(wasmtime::Error::msg(
                 "Wizer module initialization cannot make progress; check for an unresolved top-level await",
             ))
         }
-        Ok(Err(error))
+        Some(Err(error))
             if error.downcast_ref::<wasmtime::Trap>() != Some(&wasmtime::Trap::Interrupt) =>
         {
             Err(error)

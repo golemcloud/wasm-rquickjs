@@ -15,7 +15,7 @@ use rquickjs::{
     IntoJs, Module, Object, Persistent, Promise, Value,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -278,7 +278,7 @@ impl JsState {
                     format_caught_error(e)
                 )
             });
-            finish_module_promise(evaluation, sync)
+            finish_module_promise(&ctx, evaluation, sync)
                 .await
                 .catch(&ctx)
                 .unwrap_or_else(|e| {
@@ -300,7 +300,7 @@ impl JsState {
                             format_caught_error(e)
                         )
                     });
-                finish_module_promise(import, sync)
+                finish_module_promise(&ctx, import, sync)
                     .await
                     .catch(&ctx)
                     .unwrap_or_else(|e| {
@@ -373,16 +373,28 @@ impl JsState {
     }
 }
 
-async fn finish_module_promise(promise: Promise<'_>, sync: bool) -> rquickjs::Result<()> {
-    if sync {
+async fn finish_module_promise<'js>(
+    ctx: &Ctx<'js>,
+    promise: Promise<'js>,
+    sync: bool,
+) -> rquickjs::Result<()> {
+    if !sync {
+        return promise.into_future().await;
+    }
+    loop {
         match promise.finish() {
-            Err(Error::WouldBlock) => panic!(
-                "Module initialization is pending in a synchronous export; use an async export for startup that awaits host work"
-            ),
-            result => result,
+            // `finish` runs only QuickJS jobs. `process.nextTick` callbacks and the rejection
+            // checkpoint need no host result, so run them before concluding that the module
+            // waits for the host.
+            Err(Error::WouldBlock) => {
+                if !run_process_turn_checkpoint(ctx)? {
+                    panic!(
+                        "Module initialization is pending in a synchronous export; use an async export for startup that awaits host work"
+                    )
+                }
+            }
+            result => return result,
         }
-    } else {
-        promise.into_future().await
     }
 }
 
@@ -400,7 +412,8 @@ static mut INIT: InitState = InitState::NotStarted;
 
 thread_local! {
     static SYNC_ENTRY: Cell<bool> = const { Cell::new(false) };
-    static INIT_WAITERS: RefCell<Vec<futures::channel::oneshot::Sender<()>>> = const { RefCell::new(Vec::new()) };
+    static INIT_WAITERS: RefCell<BTreeMap<u64, futures::channel::oneshot::Sender<()>>> = const { RefCell::new(BTreeMap::new()) };
+    static NEXT_INIT_WAITER: Cell<u64> = const { Cell::new(0) };
 }
 
 struct Initializing;
@@ -422,9 +435,28 @@ impl Drop for Initializing {
         if matches!(unsafe { INIT }, InitState::InProgress) {
             unsafe { INIT = InitState::Failed };
         }
-        for waiter in INIT_WAITERS.with_borrow_mut(std::mem::take) {
+        for waiter in INIT_WAITERS.with_borrow_mut(std::mem::take).into_values() {
             let _ = waiter.send(());
         }
+    }
+}
+
+/// A caller waiting for the initializer. Dropping it, also when the caller is cancelled while
+/// initialization is still pending, unregisters its channel.
+struct InitWaiter(u64);
+
+impl InitWaiter {
+    fn register(sender: futures::channel::oneshot::Sender<()>) -> Self {
+        let id = NEXT_INIT_WAITER.get();
+        NEXT_INIT_WAITER.set(id + 1);
+        INIT_WAITERS.with_borrow_mut(|waiters| waiters.insert(id, sender));
+        Self(id)
+    }
+}
+
+impl Drop for InitWaiter {
+    fn drop(&mut self) {
+        INIT_WAITERS.with_borrow_mut(|waiters| waiters.remove(&self.0));
     }
 }
 
@@ -457,8 +489,9 @@ pub async fn ensure_initialized() -> &'static JsState {
                     "A synchronous export cannot wait for module initialization"
                 );
                 let (sender, receiver) = futures::channel::oneshot::channel();
-                INIT_WAITERS.with_borrow_mut(|waiters| waiters.push(sender));
+                let waiter = InitWaiter::register(sender);
                 let _ = receiver.await;
+                drop(waiter);
             }
             InitState::WizerPreInitialized => {
                 let initializing = Initializing::begin();

@@ -1015,6 +1015,30 @@ async fn optimizer_interrupts_nonyielding_initializer_without_writing_output() -
     Ok(())
 }
 
+/// The initializer deadline must not need the caller's Tokio timer driver.
+#[test]
+fn optimizer_runs_on_a_tokio_runtime_without_timers() -> anyhow::Result<()> {
+    let temp = Utf8TempDir::new()?;
+    let input = temp.path().join("set-global.wasm");
+    let output = temp.path().join("snapshot.wasm");
+    std::fs::write(
+        &input,
+        wat::parse_str(
+            r#"(component
+            (core module $m
+                (memory (export "memory") 1)
+                (global $value (mut i32) (i32.const 0))
+                (func (export "init") (global.set $value (i32.const 7))))
+            (core instance $i (instantiate $m))
+            (func (export "wizer-initialize") (canon lift (core func $i "init"))))"#,
+        )?,
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    runtime.block_on(optimize_component(&input, &output, "wizer-initialize"))?;
+    assert!(output.exists());
+    Ok(())
+}
+
 #[test]
 fn optimizer_restores_live_services_after_deterministic_preinit() -> anyhow::Result<()> {
     use std::process::Command;
