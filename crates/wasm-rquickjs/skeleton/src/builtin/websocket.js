@@ -213,6 +213,11 @@ class WebSocket {
                 //   ["closed", { code, reason }]
                 //   ["error", string]
                 const result = await this._connection.receive();
+                // A receive that was pending when the socket closed must not deliver after `close`.
+                if (this._readyState === CLOSED) {
+                    this._receiveLoopRunning = false;
+                    return;
+                }
                 const [type, data] = result;
 
                 if (type === 'text') {
@@ -491,12 +496,18 @@ class WebSocketStream {
 
         let resolveClosed, rejectClosed;
         this._closed = new Promise((res, rej) => { resolveClosed = res; rejectClosed = rej; });
+        this._rejectClosed = rejectClosed;
 
         this._connection = null;
         this._readableController = null;
         this._writableStarted = false;
         this._pendingClose = null;
         this._closing = null;
+        // The first close request of any kind decides the close code and reason.
+        this._closeRequest = null;
+        // The send that the writable is running, so a graceful close can wait for it.
+        this._writing = null;
+        this._failed = false;
         this._finishClose = (code, reason) => {
             this._readableController?.close();
             this._readableController = null;
@@ -522,7 +533,6 @@ class WebSocketStream {
                 return;
             }
 
-            const conn = this._connection;
             const self = this;
 
             const readable = new ReadableStream({
@@ -537,21 +547,12 @@ class WebSocketStream {
             });
 
             const writable = new WritableStream({
-                async write(chunk) {
-                    if (!conn) {
-                        throw new Error('WebSocketStream is closed');
-                    }
-                    if (typeof chunk === 'string') {
-                        await conn.send_text(chunk);
-                    } else if (chunk instanceof ArrayBuffer) {
-                        await conn.send_binary(new Uint8Array(chunk));
-                    } else if (ArrayBuffer.isView(chunk)) {
-                        await conn.send_binary(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-                    } else if (typeof Blob !== 'undefined' && chunk instanceof Blob) {
-                        await conn.send_binary(new Uint8Array(await chunk.arrayBuffer()));
-                    } else {
-                        await conn.send_text(String(chunk));
-                    }
+                write(chunk) {
+                    const sending = self._send(chunk);
+                    self._writing = sending;
+                    return sending.finally(() => {
+                        if (self._writing === sending) self._writing = null;
+                    });
                 },
                 close() {
                     return self._closeConnection(1000, '');
@@ -570,6 +571,47 @@ class WebSocketStream {
                 extensions: '',
             });
         });
+    }
+
+    async _send(chunk) {
+        let message;
+        if (typeof chunk === 'string') {
+            message = chunk;
+        } else if (chunk instanceof ArrayBuffer) {
+            message = new Uint8Array(chunk);
+        } else if (ArrayBuffer.isView(chunk)) {
+            message = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        } else if (typeof Blob !== 'undefined' && chunk instanceof Blob) {
+            message = new Uint8Array(await chunk.arrayBuffer());
+        } else {
+            message = String(chunk);
+        }
+        const conn = this._connection;
+        if (!conn) {
+            throw new Error('WebSocketStream is closed');
+        }
+        try {
+            if (typeof message === 'string') {
+                await conn.send_text(message);
+            } else {
+                await conn.send_binary(message);
+            }
+        } catch (e) {
+            const err = new Error(e.message || String(e));
+            this._fail(err);
+            throw err;
+        }
+    }
+
+    // A failed send fails the connection: the readable side errors and `closed` rejects, also
+    // while a receive is still pending. No close frame follows.
+    _fail(err) {
+        if (this._failed) return;
+        this._failed = true;
+        this._connection = null;
+        this._readableController?.error(err);
+        this._readableController = null;
+        this._rejectClosed(err);
     }
 
     async _pumpReadable(rejectClosed) {
@@ -605,6 +647,9 @@ class WebSocketStream {
     }
 
     async _closeConnection(code, reason) {
+        if (!this._closeRequest) this._closeRequest = { code, reason };
+        ({ code, reason } = this._closeRequest);
+        if (this._failed) return;
         if (this._closing) return this._closing;
         if (this._connection) {
             const connection = this._connection;
@@ -627,9 +672,29 @@ class WebSocketStream {
     get closed() { return this._closed; }
 
     close(options) {
+        if (this._closeRequest) return;
         const code = (options && options.closeCode) || 1000;
         const reason = (options && options.reason) || '';
-        this._closeConnection(code, reason);
+        this._closeRequest = { code, reason };
+        if (this._writing) {
+            this._closeAfterWrites();
+        } else {
+            this._closeConnection(code, reason);
+        }
+    }
+
+    // A graceful close starts the native close only after the writes that the writable accepted
+    // before it. Abort and cancel close at once.
+    async _closeAfterWrites() {
+        while (this._writing) {
+            try {
+                await this._writing;
+            } catch (_) {}
+            // The writable starts its next queued write before the next macrotask.
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        const { code, reason } = this._closeRequest;
+        await this._closeConnection(code, reason);
     }
 }
 

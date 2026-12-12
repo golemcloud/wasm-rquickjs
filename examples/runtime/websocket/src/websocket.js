@@ -147,9 +147,23 @@ export const testStreamPendingConnect = async (closeEarly, shouldFail) => {
     return closeResult.value.closeCode === 1000 && closeResult.value.reason === '';
 };
 
-export const testPendingIo = async (send, shouldFail) => {
+const settle = async () => {
+    for (let i = 0; i < 5; i++) await nextTurn();
+};
+
+// Waits on a real timer, so the host can complete the held receive, until the classic receive
+// loop has seen its result.
+const receiveLoopEnded = async (ws) => {
+    for (let i = 0; i < 2000 && ws._receiveLoopRunning; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    if (ws._receiveLoopRunning) throw new Error('the held receive did not complete');
+};
+
+export const testPendingIo = async (send, shouldFail, lateReceive) => {
     const ws = new WebSocket('ws://localhost:9999/echo');
     const events = [];
+    ws.onmessage = () => events.push('message');
     const closed = new Promise((resolve) => {
         ws.onerror = (event) => events.push(event.message.includes('send refused') ? 'error' : 'wrong-error');
         ws.onclose = (event) => {
@@ -179,10 +193,14 @@ export const testPendingIo = async (send, shouldFail) => {
         || JSON.stringify(events) !== JSON.stringify(expected)) {
         throw new Error(JSON.stringify({ events, expected, state: ws.readyState, buffered: ws.bufferedAmount }));
     }
-    if (send && shouldFail) {
+    if ((send && shouldFail) || lateReceive) {
+        // The held receive completes only after the close event.
         console.info('websocket-pending-io: release-receive');
-        await nextTurn();
-        if (JSON.stringify(events) !== JSON.stringify(expected)) throw new Error('duplicate terminal event');
+        await receiveLoopEnded(ws);
+        await settle();
+        if (JSON.stringify(events) !== JSON.stringify(expected)) {
+            throw new Error(`event after the close event: ${JSON.stringify(events)}`);
+        }
     }
     return true;
 };
@@ -197,7 +215,16 @@ export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
     const { readable, writable } = await stream.opened;
     const writer = writable.getWriter();
     let pending;
-    if (send) {
+    if (send && closeKind === 'public-close') {
+        // Both writes are accepted before close; close must wait for them.
+        const first = writer.write(new Uint8Array([2, 3]));
+        const second = writer.write('tail');
+        if (stream.close({ closeCode: 3004, reason: 'first' }) !== undefined) {
+            throw new Error('stream close must return void');
+        }
+        stream.close({ closeCode: 3006, reason: 'ignored' });
+        pending = Promise.all([first, second]);
+    } else if (send) {
         pending = writer.write(new Uint8Array([2, 3]))
             .then(() => writer.write('tail')).then(() => writer.close());
     } else if (closeKind === 'abort') {
@@ -224,13 +251,26 @@ export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
     if (operationSettled || closedSettled) throw new Error('stream I/O settled before the host');
     console.info('websocket-pending-io: release');
     const result = await operation;
-    if (send && shouldFail) stream.close();
+    // A failed send must settle the stream while the receive is still held and without a close.
     const terminal = await closed;
-    if (closeKind === 'cancel-text' || closeKind === 'cancel-binary') {
+    let readError;
+    if (send && shouldFail) {
+        try {
+            await readable.getReader().read();
+        } catch (error) {
+            readError = error.message;
+        }
+    }
+    if (closeKind === 'cancel-text' || closeKind === 'cancel-binary' || (send && shouldFail)) {
         console.info('websocket-pending-io: release-receive');
     }
-    await nextTurn();
-    return (send && shouldFail ? result.error?.includes('send refused') : result.error === undefined)
+    await settle();
+    if (send && shouldFail) {
+        return result.error?.includes('send refused') === true
+            && terminal.error?.includes('send refused') === true
+            && readError?.includes('send refused') === true;
+    }
+    return result.error === undefined
         && terminal.value.closeCode === (closeKind.startsWith('public') ? 3004 : 1000)
         && terminal.value.reason === (closeKind.startsWith('public') ? 'first' : closeKind === 'abort' ? 'aborted' : '');
 };

@@ -174,7 +174,10 @@ async fn websocket_pending_io(
     for stream in [false, true] {
         for (send, close_kind) in [
             (true, "close"),
+            (true, "public-close"),
             (false, "close"),
+            (false, "late-text"),
+            (false, "late-binary"),
             (false, "abort"),
             (false, "cancel"),
             (false, "public-close"),
@@ -184,7 +187,10 @@ async fn websocket_pending_io(
             (false, "cancel-text"),
             (false, "cancel-binary"),
         ] {
-            if !stream && close_kind != "close" {
+            // `late-*` holds a receive that completes after the classic close event; the stream
+            // variants of a late receive are `cancel-text` and `cancel-binary`.
+            let late = close_kind.starts_with("late");
+            if (!stream && close_kind != "close" && !late) || (stream && late) {
                 continue;
             }
             for fail in [false, true] {
@@ -198,16 +204,21 @@ async fn websocket_pending_io(
                     },
                     fail,
                     match close_kind {
-                        "cancel-text" => WsIoReceive::Text,
-                        "cancel-binary" => WsIoReceive::Binary,
-                        _ if !stream && send && fail => WsIoReceive::Failure,
+                        "cancel-text" | "late-text" => WsIoReceive::Text,
+                        "cancel-binary" | "late-binary" => WsIoReceive::Binary,
+                        // A held receive shows that a failed stream send settles the stream
+                        // without waiting for the receive.
+                        _ if send && fail && stream => WsIoReceive::Text,
+                        _ if send && fail => WsIoReceive::Failure,
                         _ => WsIoReceive::Closed,
                     },
                 );
                 let mut args = vec![Val::Bool(send), Val::Bool(fail)];
-                if stream {
-                    args.push(Val::String(close_kind.to_string()));
-                }
+                args.push(if stream {
+                    Val::String(close_kind.to_string())
+                } else {
+                    Val::Bool(late)
+                });
                 let function = if stream {
                     "test-stream-pending-io"
                 } else {
@@ -240,7 +251,8 @@ async fn websocket_pending_io(
                 } else {
                     vec![]
                 };
-                if stream || !send || !fail {
+                // A failed send fails the connection: no close frame follows it.
+                if !(send && fail) {
                     expected.push(WsSentMessage::Close(
                         Some(if stream && !close_kind.starts_with("public") {
                             1000
