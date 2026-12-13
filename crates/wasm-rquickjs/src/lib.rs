@@ -51,6 +51,8 @@ mod exports;
 mod imports;
 mod inject;
 mod javascript;
+#[cfg(feature = "names")]
+pub mod names;
 #[cfg(feature = "optimize")]
 mod optimize;
 mod rust_bindgen;
