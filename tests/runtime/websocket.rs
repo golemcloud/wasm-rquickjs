@@ -206,10 +206,8 @@ async fn websocket_pending_io(
                     match close_kind {
                         "cancel-text" | "late-text" => WsIoReceive::Text,
                         "cancel-binary" | "late-binary" => WsIoReceive::Binary,
-                        // A held receive shows that a failed stream send settles the stream
-                        // without waiting for the receive.
-                        _ if send && fail && stream => WsIoReceive::Text,
-                        _ if send && fail => WsIoReceive::Failure,
+                        // After a failed send, the receive stays held until a native close
+                        // releases the connection.
                         _ => WsIoReceive::Closed,
                     },
                 );
@@ -251,8 +249,12 @@ async fn websocket_pending_io(
                 } else {
                     vec![]
                 };
-                // A failed send fails the connection: no close frame follows it.
-                if !(send && fail) {
+                // A failed send fails the connection and releases it with a native close
+                // without a code, which ends the held receive.
+                if send && fail {
+                    assert!(control.received.load(Ordering::SeqCst), "{case}");
+                    expected.push(WsSentMessage::Close(None, None));
+                } else {
                     expected.push(WsSentMessage::Close(
                         Some(if stream && !close_kind.starts_with("public") {
                             1000
@@ -274,6 +276,38 @@ async fn websocket_pending_io(
                 assert_eq!(instance.read_ws_sent(), expected, "{case}");
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+async fn websocket_stream_close_order(
+    #[tagged_as("websocket")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    let prepared = GolemPreparedComponent::new(compiled.wasm_path())?;
+    // The offsets cover the microtasks between the completion of the first send and the start
+    // of the second one.
+    for offset in 0..10u32 {
+        let mut instance = TestInstance::from_golem_prepared(&prepared).await?;
+        let control = instance.hold_ws_io(WsIoOperation::Send, false, WsIoReceive::Closed);
+        let (result, output) = tokio::time::timeout(
+            Duration::from_secs(10),
+            instance.invoke_and_capture_output(
+                None,
+                "test-stream-close-order",
+                &[Val::U32(offset)],
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("offset {offset}: the close did not finish"));
+        assert_eq!(result?, Some(Val::Bool(true)), "offset {offset}: {output}");
+        assert!(control.received.load(Ordering::SeqCst), "offset {offset}");
+        assert_eq!(control.dropped.load(Ordering::SeqCst), 1, "offset {offset}");
+        assert_eq!(
+            instance.read_ws_sent(),
+            vec![WsSentMessage::Close(Some(3004), Some("first".to_string()))],
+            "offset {offset}"
+        );
     }
     Ok(())
 }

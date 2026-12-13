@@ -1,5 +1,9 @@
 import { ws_connect } from '__wasm_rquickjs_builtin/websocket_native';
 import { Event as NodeEvent } from 'node:events';
+import {
+    __writableStreamClose as writableStreamClose,
+    __writableStreamCloseState as writableStreamCloseState,
+} from '__wasm_rquickjs_builtin/streams';
 
 // readyState constants
 const CONNECTING = 0;
@@ -351,7 +355,10 @@ class WebSocket {
             this._pendingClose = null;
             const wasClosed = this._readyState === CLOSED;
             this._readyState = CLOSED;
+            const connection = this._connection;
             this._connection = null;
+            // Best-effort release of the native connection, so that a pending receive ends.
+            connection?.close(undefined, undefined).catch(() => {});
             if (!wasClosed) {
                 this._dispatch('error', new ErrorEvent(e.message || String(e)));
                 this._dispatch('close', new CloseEvent(1006, '', false));
@@ -500,13 +507,12 @@ class WebSocketStream {
 
         this._connection = null;
         this._readableController = null;
+        this._writable = null;
         this._writableStarted = false;
         this._pendingClose = null;
         this._closing = null;
         // The first close request of any kind decides the close code and reason.
         this._closeRequest = null;
-        // The send that the writable is running, so a graceful close can wait for it.
-        this._writing = null;
         this._failed = false;
         this._finishClose = (code, reason) => {
             this._readableController?.close();
@@ -548,11 +554,7 @@ class WebSocketStream {
 
             const writable = new WritableStream({
                 write(chunk) {
-                    const sending = self._send(chunk);
-                    self._writing = sending;
-                    return sending.finally(() => {
-                        if (self._writing === sending) self._writing = null;
-                    });
+                    return self._send(chunk);
                 },
                 close() {
                     return self._closeConnection(1000, '');
@@ -561,6 +563,8 @@ class WebSocketStream {
                     return self._closeConnection(1000, reason ? String(reason) : '');
                 }
             });
+
+            this._writable = writable;
 
             const negotiatedProtocol = this._protocols.length > 0 ? this._protocols[0] : '';
 
@@ -604,14 +608,17 @@ class WebSocketStream {
     }
 
     // A failed send fails the connection: the readable side errors and `closed` rejects, also
-    // while a receive is still pending. No close frame follows.
+    // while a receive is still pending. Later close requests settle nothing.
     _fail(err) {
         if (this._failed) return;
         this._failed = true;
+        const connection = this._connection;
         this._connection = null;
         this._readableController?.error(err);
         this._readableController = null;
         this._rejectClosed(err);
+        // Best-effort release of the native connection, so that a pending receive ends.
+        connection?.close(undefined, undefined).catch(() => {});
     }
 
     async _pumpReadable(rejectClosed) {
@@ -675,26 +682,18 @@ class WebSocketStream {
         if (this._closeRequest) return;
         const code = (options && options.closeCode) || 1000;
         const reason = (options && options.reason) || '';
+        const writable = this._writable ? writableStreamCloseState(this._writable) : null;
+        // A close of the writable that came first decides the close code and reason.
+        if (writable === 'closing') return;
         this._closeRequest = { code, reason };
-        if (this._writing) {
-            this._closeAfterWrites();
+        if (writable === 'writable') {
+            // A graceful close is the writable's own close: it starts the native close after the
+            // writes that the writable accepted before it, and the writable rejects later writes.
+            // Abort and cancel close at once.
+            writableStreamClose(this._writable);
         } else {
             this._closeConnection(code, reason);
         }
-    }
-
-    // A graceful close starts the native close only after the writes that the writable accepted
-    // before it. Abort and cancel close at once.
-    async _closeAfterWrites() {
-        while (this._writing) {
-            try {
-                await this._writing;
-            } catch (_) {}
-            // The writable starts its next queued write before the next macrotask.
-            await new Promise((resolve) => setImmediate(resolve));
-        }
-        const { code, reason } = this._closeRequest;
-        await this._closeConnection(code, reason);
     }
 }
 

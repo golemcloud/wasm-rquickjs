@@ -194,8 +194,9 @@ export const testPendingIo = async (send, shouldFail, lateReceive) => {
         throw new Error(JSON.stringify({ events, expected, state: ws.readyState, buffered: ws.bufferedAmount }));
     }
     if ((send && shouldFail) || lateReceive) {
-        // The held receive completes only after the close event.
-        console.info('websocket-pending-io: release-receive');
+        // A late receive completes only after the close event. After a failed send, only the
+        // native close that releases the connection ends the held receive.
+        if (lateReceive) console.info('websocket-pending-io: release-receive');
         await receiveLoopEnded(ws);
         await settle();
         if (JSON.stringify(events) !== JSON.stringify(expected)) {
@@ -215,6 +216,7 @@ export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
     const { readable, writable } = await stream.opened;
     const writer = writable.getWriter();
     let pending;
+    let lateWrite;
     if (send && closeKind === 'public-close') {
         // Both writes are accepted before close; close must wait for them.
         const first = writer.write(new Uint8Array([2, 3]));
@@ -223,6 +225,8 @@ export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
             throw new Error('stream close must return void');
         }
         stream.close({ closeCode: 3006, reason: 'ignored' });
+        // The close is the writable's close: a later write is refused and never sent.
+        lateWrite = writer.write('late').then(() => 'sent', (error) => error.message);
         pending = Promise.all([first, second]);
     } else if (send) {
         pending = writer.write(new Uint8Array([2, 3]))
@@ -237,8 +241,9 @@ export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
             throw new Error('stream close must return void');
         }
         stream.close({ closeCode: 3006, reason: 'ignored' });
+        // The public close already closes the writable, so observe the writer's `closed`.
         pending = closeKind === 'public-abort' ? writer.abort('ignored')
-            : closeKind === 'public-cancel' ? readable.cancel() : writer.close();
+            : closeKind === 'public-cancel' ? readable.cancel() : writer.closed;
     } else {
         pending = writer.close();
     }
@@ -261,10 +266,15 @@ export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
             readError = error.message;
         }
     }
-    if (closeKind === 'cancel-text' || closeKind === 'cancel-binary' || (send && shouldFail)) {
+    // After a failed send, only the native close that releases the connection ends the held
+    // receive.
+    if (closeKind === 'cancel-text' || closeKind === 'cancel-binary') {
         console.info('websocket-pending-io: release-receive');
     }
     await settle();
+    if (lateWrite && !(await lateWrite).includes('closing or closed')) {
+        throw new Error(`a write after close was accepted: ${await lateWrite}`);
+    }
     if (send && shouldFail) {
         return result.error?.includes('send refused') === true
             && terminal.error?.includes('send refused') === true
@@ -273,4 +283,53 @@ export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
     return result.error === undefined
         && terminal.value.closeCode === (closeKind.startsWith('public') ? 3004 : 1000)
         && terminal.value.reason === (closeKind.startsWith('public') ? 'first' : closeKind === 'abort' ? 'aborted' : '');
+};
+
+// Drives the writable against a stub connection whose sends the test completes, and requests
+// the close `offset` microtasks after the first send completes. The close must wait for the
+// write that the writable accepted before it, wherever it lands, and refuse a later write.
+export const testStreamCloseOrder = async (offset) => {
+    const stream = new WebSocketStream('ws://localhost:9999/echo');
+    const { writable } = await stream.opened;
+    const native = stream._connection;
+    const events = [];
+    let complete = null;
+    stream._connection = {
+        send_text: (text) => {
+            events.push(`send:${text}`);
+            return new Promise((resolve) => {
+                complete = () => {
+                    complete = null;
+                    events.push(`sent:${text}`);
+                    resolve();
+                };
+            });
+        },
+        send_binary: () => { throw new Error('unexpected binary send'); },
+        close: (code, reason) => {
+            events.push(`close:${code}:${reason}`);
+            return native.close(code, reason);
+        },
+        receive: () => native.receive(),
+    };
+    const writer = writable.getWriter();
+    const writes = Promise.all([writer.write('a'), writer.write('b')]);
+    complete();
+    for (let i = 0; i < offset; i++) await Promise.resolve();
+    stream.close({ closeCode: 3004, reason: 'first' });
+    const late = writer.write('late').then(() => 'sent', (error) => error.message);
+    for (let i = 0; i < 100 && !complete; i++) await nextTurn();
+    if (!complete) throw new Error(`the second write did not start: ${JSON.stringify(events)}`);
+    complete();
+    await writes;
+    const terminal = await stream.closed;
+    // Lets the held receive, which the native close ends, return before the invocation does.
+    await settle();
+    const expected = ['send:a', 'sent:a', 'send:b', 'sent:b', 'close:3004:first'];
+    if (JSON.stringify(events) !== JSON.stringify(expected)
+        || !(await late).includes('closing or closed')
+        || terminal.closeCode !== 3004 || terminal.reason !== 'first') {
+        throw new Error(JSON.stringify({ offset, events, late: await late, terminal }));
+    }
+    return true;
 };

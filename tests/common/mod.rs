@@ -76,13 +76,14 @@ pub enum WsIoReceive {
     Closed,
     Text,
     Binary,
-    Failure,
 }
 
 pub struct WsIoControl {
     pub started: AtomicBool,
     pub finished: AtomicBool,
     pub dropped: AtomicUsize,
+    /// The held receive returned.
+    pub received: AtomicBool,
     pub operation: WsIoOperation,
     pub fail: bool,
     receive: WsIoReceive,
@@ -234,6 +235,7 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnectionWithStore<Host
         let control = store.with(|mut access| access.get().ws_io.clone());
         if let Some(control) = control {
             control.peer_closed.notified().await;
+            control.received.store(true, Ordering::SeqCst);
             return Ok(match control.receive {
                 WsIoReceive::Closed => Err(ws_mock_p3::golem::websocket::client::Error::Closed(
                     control.peer_close.lock().unwrap().clone(),
@@ -245,11 +247,6 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnectionWithStore<Host
                     Ok(ws_mock_p3::golem::websocket::client::Message::Binary(vec![
                         8, 1,
                     ]))
-                }
-                WsIoReceive::Failure => {
-                    Err(ws_mock_p3::golem::websocket::client::Error::ReceiveFailure(
-                        "peer vanished".to_string(),
-                    ))
                 }
             });
         } else {
@@ -4094,6 +4091,7 @@ impl TestInstance {
             started: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             dropped: AtomicUsize::new(0),
+            received: AtomicBool::new(false),
             release: tokio::sync::Notify::new(),
             peer_closed: tokio::sync::Notify::new(),
             peer_close: Mutex::new(None),
