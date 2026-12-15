@@ -184,7 +184,7 @@ async fn node_http_response_cancellation_destroy(
 async fn node_http_response_cancellation_abort_request(
     #[tagged_as("node_http")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {
-    for test_case in [1, 18, 19, 20] {
+    for test_case in [1, 18, 19, 20, 21] {
         response_cancellation(compiled, test_case).await?;
     }
     Ok(())

@@ -1998,9 +1998,11 @@ pub fn spawn_stream_writer<T, R, F>(
     R: for<'js> FromJs<'js> + 'static,
     F: Fn(R) -> T + 'static,
 {
-    spawn_local(super::custom_invocation_context::scoped(
-        stream_writer_task(js_value, writer, convert),
-    ));
+    let writer_guard = get_js_state().writer_lease.register_writer();
+    spawn_local(super::custom_invocation_context::scoped(async move {
+        let _writer_guard = writer_guard;
+        stream_writer_task(js_value, writer, convert).await;
+    }));
 }
 
 /// Whether a settled deferred promise should be fulfilled or rejected, and with what JS value.

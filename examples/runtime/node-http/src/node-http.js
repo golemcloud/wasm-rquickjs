@@ -151,15 +151,21 @@ export async function httpResponseCancellation(port, testCase) {
     const bufferedEof = [12, 13, 17].includes(testCase);
     const backpressure = testCase >= 14 && testCase <= 16;
     const noErrorListener = testCase >= 9 && testCase <= 11;
-    const path = testCase === 6 || testCase === 19 ? 'finite-response-body'
+    const completedBody = testCase === 6 || testCase === 19 || testCase === 21;
+    const path = completedBody ? 'finite-response-body'
         : bufferedEof ? 'finite-keepalive-response-body'
         : backpressure ? 'backpressure-response-body'
         : testCase === 7 ? 'truncated-response-body'
         : testCase === 8 ? 'empty-response-body' : 'pending-response-body';
     const response = await new Promise(resolve => {
         request = http.get(`http://localhost:${port}/${path}`, {
-            signal: testCase === 18 || testCase === 19 ? abort.signal : undefined,
-        }, resolve);
+            signal: [18, 19, 21].includes(testCase) ? abort.signal : undefined,
+        }, res => {
+            // A close handler attached in the response callback, before the request closes,
+            // aborts synchronously after the body completed.
+            if (testCase === 21) res.on('close', () => abort.abort(new Error('in close handler')));
+            resolve(res);
+        });
         request.on('error', error => requestErrors.push(error));
     });
     let closes = 0;
@@ -186,7 +192,7 @@ export async function httpResponseCancellation(port, testCase) {
         return closes === 1 && response.complete && errors.length === 0
             && ends === (testCase === 17 ? 0 : 1) && aborts === (testCase === 17 ? 1 : 0);
     }
-    if (testCase >= 6 && testCase <= 8 || testCase === 19) {
+    if (testCase >= 6 && testCase <= 8 || testCase === 19 || testCase === 21) {
         response.on('data', chunk => { chunks += chunk.toString(); });
         await closed;
         if (testCase === 19) abort.abort(new Error('after completed body'));
@@ -200,7 +206,7 @@ export async function httpResponseCancellation(port, testCase) {
         }
         return closes === 1 && ends === 1 && response.complete && errors.length === 0
             && aborts === 0 && requestErrors.length === 0
-            && chunks === (testCase === 6 || testCase === 19 ? 'first chunksecond chunk' : '');
+            && chunks === (completedBody ? 'first chunksecond chunk' : '');
     }
     if (backpressure) {
         response.read(0);

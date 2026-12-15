@@ -187,7 +187,7 @@ export function inspectFuture(mode, f) {
   }
   if (mode === 1) return f;
   if (mode === 3) {
-    f.weak().weak().then(() => observer.cleanupComplete());
+    f.weak().weak().then(() => observer.cleanupComplete(), () => observer.cleanupComplete());
     return 42;
   }
   if (mode === 5) {
@@ -224,6 +224,22 @@ export function inspectFuture(mode, f) {
     const fifth = await f.catch(() => 999);
     return first + 2 * second + 3 * third + 4 * fourth + 5 * fifth + finallyCalls;
   })();
+}
+
+// Returns a stream whose last item is the value of a weak signal. The host reads the stream only
+// after it sent the signal, so the producer waits with its first item until then.
+export async function runWeakSignalStream(signal) {
+  const received = new Promise(resolve => {
+    signal.weak().then(value => {
+      observer.cleanupComplete();
+      resolve(value);
+    });
+  });
+  async function* items() {
+    yield 1;
+    yield await received;
+  }
+  return items();
 }
 
 // Receives a component `stream<u8>` from the host, exposed to JS as an async-iterable.

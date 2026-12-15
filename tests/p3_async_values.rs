@@ -1722,6 +1722,21 @@ fn p3_future_readers_start_on_observation_and_support_forwarding() {
                         pending.unwrap().send(71).is_err(),
                         "settlement must drop the weak reader without delivering its callback"
                     );
+                    // The dropped weak promise stays pending: no fulfilment or rejection reaction
+                    // runs in a later invocation either.
+                    let bindings = AsyncValues::new(&mut store, &instance)?;
+                    let ready = FutureReader::new(&mut store, ready_future(17))?;
+                    let later = store
+                        .run_concurrent(async move |accessor| {
+                            bindings.call_take_future(accessor, ready).await
+                        })
+                        .await??;
+                    assert_eq!(later, 18);
+                    assert_eq!(
+                        store.data().nested_cleanup_calls,
+                        0,
+                        "a dropped weak promise must neither fulfil nor reject"
+                    );
                     continue;
                 } else {
                     if matches!(mode, 8 | 9 | 10 | 11 | 13) {
@@ -1741,6 +1756,73 @@ fn p3_future_readers_start_on_observation_and_support_forwarding() {
             Ok::<(), anyhow::Error>(())
         });
     }
+}
+
+/// A returned stream keeps its invocation's weak observers while its producer waits for the host
+/// to read: the host holds the stream unread until the weak signal was delivered, and the
+/// producer's last item is the signal it received.
+#[test]
+fn p3_backpressured_returned_stream_keeps_weak_observers_until_it_finishes() {
+    for post_return in [false, true] {
+        let temp = Utf8TempDir::new().expect("temp dir");
+        let features = if post_return {
+            "p3,crypto,zlib,encoding,post-return-drain"
+        } else {
+            "p3,crypto,zlib,encoding"
+        };
+        let wasm =
+            generate_and_build_with_features(&temp, "async-values", "async_values", features)
+                .expect("generate + build");
+        block_on_with_timeout(120, async {
+            let engine = engine()?;
+            let component = Component::from_file(&engine, wasm)?;
+            let linker = base_linker(&engine)?;
+            let mut store = new_store(&engine);
+            let bindings = AsyncValues::instantiate_async(&mut store, &component, &linker).await?;
+            let (signal, signal_rx) = oneshot::channel();
+            let reader = FutureReader::new(&mut store, OneshotProducer::new(signal_rx))?;
+            let execution = store.run_concurrent(async move |accessor| -> Result<Vec<u8>> {
+                let stream = bindings
+                    .call_run_weak_signal_stream(accessor, reader)
+                    .await?;
+                // Another invocation runs to its end while the producer waits for the host.
+                let ready =
+                    accessor.with(|mut access| FutureReader::new(&mut access, ready_future(17)))?;
+                assert_eq!(bindings.call_take_future(accessor, ready).await?, 18);
+                assert!(
+                    !signal.is_canceled(),
+                    "post_return={post_return}: the weak observer was dropped while the \
+                     invocation's stream producer was backpressured"
+                );
+                signal
+                    .send(71)
+                    .expect("the weak observer disappeared before the signal");
+                let (tx, rx) = mpsc::channel::<u8>(16);
+                accessor.with(|access| stream.pipe(access, PipeConsumer::new(tx)))?;
+                Ok(rx.collect::<Vec<u8>>().await)
+            });
+            let items = tokio::time::timeout(Duration::from_secs(45), execution)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "post_return={post_return}: the stream producer never received the signal"
+                    )
+                })??;
+            assert_eq!(items, vec![1, 71], "post_return={post_return}");
+            assert_eq!(
+                store.data().nested_cleanup_calls,
+                1,
+                "post_return={post_return}: the weak observer ran once"
+            );
+            Ok::<(), anyhow::Error>(())
+        });
+    }
+}
+
+fn ready_future(value: u32) -> OneshotProducer<u32> {
+    let (tx, rx) = oneshot::channel();
+    tx.send(value).expect("future receiver");
+    OneshotProducer::new(rx)
 }
 
 struct ObservedFutureProducer {

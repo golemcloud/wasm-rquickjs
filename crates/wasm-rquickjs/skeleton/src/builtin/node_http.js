@@ -1574,9 +1574,12 @@ export class ClientRequest extends OutgoingMessage {
                 };
                 signal.addEventListener('abort', onAbort, { once: true });
                 const removeAbort = () => signal.removeEventListener('abort', onAbort);
+                // The request closes once its response arrived. Remove the listener before the
+                // application's response close handlers run: an abort there comes after a
+                // completed response and must not fail the request.
                 this.once('close', () => {
                     if (this._response && !this._response.destroyed) {
-                        this._response.once('close', removeAbort);
+                        this._response.prependOnceListener('close', removeAbort);
                     } else {
                         removeAbort();
                     }
