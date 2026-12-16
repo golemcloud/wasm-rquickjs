@@ -162,7 +162,10 @@ pub struct OptimizeResult {
 /// The standard initializer must finish within 30 seconds, including its async
 /// work and drain. The limit excludes compilation, instantiation and snapshot
 /// extraction.
-/// Call it inside a Tokio runtime; the runtime needs no timer driver.
+/// Call it inside a Tokio runtime. The deadline itself needs no timer driver, but
+/// the initializer's host work runs on the runtime's drivers: guest timers need
+/// the timer driver, and outgoing HTTP needs the I/O and timer drivers. Without
+/// them, the host call panics.
 /// Unmarked components retain legacy host services with a warning; rebuild old
 /// templates to enable deterministic pre-initialization safely.
 pub async fn optimize_component(

@@ -447,7 +447,22 @@ fn build_p3_with_features(
 }
 
 fn run_p3_string_export(wasm_path: &Utf8Path, export: &str) -> anyhow::Result<String> {
-    let output = Command::new("wasmtime")
+    let output = p3_export_command(wasm_path, export).output()?;
+
+    assert!(
+        output.status.success(),
+        "P3 component invocation should succeed; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim()).map_err(Into::into)
+}
+
+fn p3_export_command(wasm_path: &Utf8Path, export: &str) -> Command {
+    let mut command = Command::new("wasmtime");
+    command
         .arg("run")
         .arg("-S")
         .arg("p3=y")
@@ -462,18 +477,51 @@ fn run_p3_string_export(wasm_path: &Utf8Path, export: &str) -> anyhow::Result<St
         .arg("component-model-async=y")
         .arg("--invoke")
         .arg(format!("{export}()"))
-        .arg(wasm_path)
-        .output()?;
+        .arg(wasm_path);
+    command
+}
 
-    assert!(
-        output.status.success(),
-        "P3 component invocation should succeed; stdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str(stdout.trim()).map_err(Into::into)
+/// Runs an export that may fail, and fails the test instead of hanging when the instance does
+/// not exit within `limit`: `wasmtime run` waits for every pending task of the instance.
+fn run_p3_export_within(
+    wasm_path: &Utf8Path,
+    export: &str,
+    limit: Duration,
+) -> anyhow::Result<std::process::Output> {
+    let mut child = p3_export_command(wasm_path, export)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdout = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stdout, &mut bytes).map(|_| bytes)
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stderr, &mut bytes).map(|_| bytes)
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!(
+                "`{export}` did not exit within {limit:?}; stderr:\n{}",
+                String::from_utf8_lossy(&stderr.join().unwrap()?)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap()?,
+        stderr: stderr.join().unwrap()?,
+    })
 }
 
 fn run_p3_string_export_with_dir(
@@ -2172,6 +2220,120 @@ fn p3_world_level_function_imports_are_importable() -> anyhow::Result<()> {
     let composed = consumer.join("composed.wasm");
     compose_provider(&socket, &provider, &composed)?;
     assert_eq!(run_p3_string_export(&composed, "run")?, "42:label");
+    Ok(())
+}
+
+/// The first async exported calls of an instance while its module initialization still awaits a
+/// timer. The consumer calls the provider's export and cancels a call by aborting its import
+/// signal, which cancels the provider's exported task. Each invocation runs a fresh instance.
+#[test]
+fn p3_first_async_calls_wait_for_or_abandon_module_initialization() -> anyhow::Result<()> {
+    let temp = Utf8TempDir::new()?;
+    let provider = temp.path().join("provider");
+    write_fixture(
+        &provider,
+        indoc! {r#"
+            package bug:init-provider;
+
+            world init-provider {
+              export call: async func(label: string) -> string;
+            }
+        "#},
+        indoc! {r#"
+            let state = 'initializing';
+            await new Promise(resolve => setTimeout(resolve, 200));
+            state = 'ready';
+            export async function call(label) { return `${label}:${state}`; }
+        "#},
+    )?;
+    generate_p3(&provider)?;
+    let provider = build_p3(&provider, "init_provider")?;
+
+    let consumer = temp.path().join("consumer");
+    write_fixture(
+        &consumer,
+        indoc! {r#"
+            package bug:init-consumer;
+
+            world init-consumer {
+              import call: async func(label: string) -> string;
+              export overlapping: async func() -> string;
+              export cancel-waiter: async func() -> string;
+              export cancel-initializer: async func() -> string;
+            }
+        "#},
+        indoc! {r#"
+            import { call } from 'init-consumer';
+            import { withSignal } from 'wasm-rquickjs:import-abort';
+
+            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+            async function settle(promise) {
+              try {
+                return await promise;
+              } catch (error) {
+                return `rejected:${error.message}`;
+              }
+            }
+
+            // Starts `label` with a signal that aborts after the provider started initializing.
+            async function abortedCall(label) {
+              const controller = new AbortController();
+              const promise = withSignal(controller.signal, () => call(label));
+              await sleep(20);
+              controller.abort(new Error('stop'));
+              return settle(promise);
+            }
+
+            export async function overlapping() {
+              return (await Promise.all([call('a'), call('b'), call('c')])).join(',');
+            }
+
+            export async function cancelWaiter() {
+              const first = call('first');
+              const waiter = await abortedCall('waiter');
+              return [waiter, await first, await call('later')].join(',');
+            }
+
+            export async function cancelInitializer() {
+              const first = abortedCall('first');
+              const waiter = settle(call('waiter'));
+              return [await first, await waiter].join(',');
+            }
+        "#},
+    )?;
+    generate_p3(&consumer)?;
+    let socket = build_p3(&consumer, "init_consumer")?;
+    let composed = consumer.join("composed.wasm");
+    compose_provider(&socket, &provider, &composed)?;
+
+    let limit = Duration::from_secs(60);
+    let run = |export| -> anyhow::Result<String> {
+        let output = run_p3_export_within(&composed, export, limit)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success(),
+            "`{export}` failed; stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_str(stdout.trim())?)
+    };
+    // Every caller waits for the one initialization and sees the initialized module.
+    assert_eq!(run("overlapping")?, "a:ready,b:ready,c:ready");
+    // A cancelled waiter leaves the initialization and later calls intact.
+    assert_eq!(
+        run("cancel-waiter")?,
+        "rejected:stop,first:ready,later:ready"
+    );
+    // A cancelled initializer leaves the module partly evaluated, so the instance traps instead
+    // of running another export over it.
+    let output = run_p3_export_within(&composed, "cancel-initializer", limit)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("Module initialization did not complete"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
     Ok(())
 }
 
