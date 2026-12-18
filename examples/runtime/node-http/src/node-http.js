@@ -120,6 +120,87 @@ export async function httpBufferedRequestFin(testCase) {
     return JSON.stringify({ response, events });
 }
 
+// Aborts a request, by its signal or its legacy abort(), at one point of its response's lifecycle
+// and returns the events that follow, in order. The runtime test compares the trace with the one
+// native Node gives for the same scenario against the same server.
+export async function httpAbortSignalMatrix(port, scenario, keepAlive) {
+    const tick = () => new Promise(resolve => setTimeout(resolve, 50));
+    const abort = new AbortController();
+    const trace = [];
+    const doAbort = where => {
+        trace.push(`ABORT@${where}`);
+        abort.abort(new Error(where));
+    };
+    const path = scenario === 0 || scenario === 6 ? 'pending-response-body'
+        : keepAlive ? 'finite-keepalive-response-body' : 'finite-response-body';
+    // wasi:http hides the Connection header, so only `agent: false` tells the request that its
+    // connection closes after the response.
+    const req = http.get(`http://localhost:${port}/${path}`, {
+        signal: abort.signal,
+        agent: keepAlive ? undefined : false,
+    });
+    req.on('error', e => trace.push(`req.error:${e.name}`));
+    req.on('close', () => trace.push('req.close'));
+    req.on('abort', () => trace.push('req.abort'));
+    const legacyAbort = where => {
+        trace.push(`ABORT@${where}`);
+        req.abort();
+    };
+    const res = await new Promise(resolve => req.on('response', resolve));
+    for (const event of ['end', 'close', 'aborted']) res.on(event, () => trace.push(`res.${event}`));
+    res.on('error', e => trace.push(`res.error:${e.message}`));
+    switch (scenario) {
+        case 0: // the body is still arriving
+            res.on('data', () => {});
+            await tick();
+            doAbort('pending');
+            break;
+        case 1: // the body arrived but the application has not read it
+            res.read(0);
+            while (!res.complete) await tick();
+            trace.push(`complete=${res.complete} ended=${res.readableEnded}`);
+            doAbort('buffered');
+            break;
+        case 2:
+            res.on('end', () => doAbort('end'));
+            res.resume();
+            break;
+        case 3:
+            res.on('close', () => doAbort('close'));
+            res.resume();
+            break;
+        case 4:
+            res.on('end', () => res.prependOnceListener('close', () => doAbort('prepended-close')));
+            res.resume();
+            break;
+        case 5:
+            res.resume();
+            await new Promise(resolve => res.on('close', resolve));
+            await tick();
+            doAbort('after-close');
+            break;
+        // The legacy `req.abort()` at the same points.
+        case 6:
+            res.on('data', () => {});
+            await tick();
+            legacyAbort('abort-pending');
+            break;
+        case 7:
+            res.on('end', () => legacyAbort('abort-end'));
+            res.resume();
+            break;
+        case 8:
+            res.resume();
+            await new Promise(resolve => res.on('close', resolve));
+            await tick();
+            legacyAbort('abort-after-close');
+            break;
+    }
+    await tick();
+    await tick();
+    return JSON.stringify(trace);
+}
+
 // Public stream operations only: the fixture never completes the pending body. The control
 // round trip gives its next read time to become pending without using a timer for synchronization.
 export async function httpResponseCancellation(port, testCase) {
