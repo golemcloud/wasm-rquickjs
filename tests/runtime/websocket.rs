@@ -311,3 +311,36 @@ async fn websocket_stream_close_order(
     }
     Ok(())
 }
+
+#[test]
+async fn websocket_stream_failure_close(
+    #[tagged_as("websocket")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    let prepared = GolemPreparedComponent::new(compiled.wasm_path())?;
+    for (kind, close) in [
+        ("bad-chunk", WsSentMessage::Close(None, None)),
+        (
+            "abort-held-send",
+            WsSentMessage::Close(Some(3004), Some("first".to_string())),
+        ),
+    ] {
+        let mut instance = TestInstance::from_golem_prepared(&prepared).await?;
+        // Holds the receive until a native close releases the connection.
+        let control = instance.hold_ws_io(WsIoOperation::Send, false, WsIoReceive::Closed);
+        let (result, output) = tokio::time::timeout(
+            Duration::from_secs(10),
+            instance.invoke_and_capture_output(
+                None,
+                "test-stream-failure-close",
+                &[Val::String(kind.to_string())],
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{kind}: the stream did not settle"));
+        assert_eq!(result?, Some(Val::Bool(true)), "{kind}: {output}");
+        assert!(control.received.load(Ordering::SeqCst), "{kind}");
+        assert_eq!(control.dropped.load(Ordering::SeqCst), 1, "{kind}");
+        assert_eq!(instance.read_ws_sent(), vec![close], "{kind}");
+    }
+    Ok(())
+}

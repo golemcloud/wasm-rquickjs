@@ -333,3 +333,68 @@ export const testStreamCloseOrder = async (offset) => {
     }
     return true;
 };
+
+// Drives the writable against a stub connection and fails it in one of two ways. `bad-chunk`
+// writes a chunk whose conversion throws and then closes the stream: the failure must settle
+// `closed` and the readable and release the native connection. `abort-held-send` aborts the
+// writer while a send is in flight and then closes the stream: the native close must wait for
+// the send, and the public close decides the close code and reason.
+export const testStreamFailureClose = async (kind) => {
+    const stream = new WebSocketStream('ws://localhost:9999/echo');
+    const { readable, writable } = await stream.opened;
+    const native = stream._connection;
+    const events = [];
+    let complete = null;
+    stream._connection = {
+        send_text: (text) => {
+            events.push(`send:${text}`);
+            return new Promise((resolve) => {
+                complete = () => {
+                    complete = null;
+                    events.push(`sent:${text}`);
+                    resolve();
+                };
+            });
+        },
+        send_binary: () => { throw new Error('unexpected binary send'); },
+        close: (code, reason) => {
+            events.push(`close:${code}:${reason}`);
+            return native.close(code, reason);
+        },
+        receive: () => native.receive(),
+    };
+    const writer = writable.getWriter();
+    const closed = stream.closed.then((value) => ({ value }), (error) => ({ error: error.message }));
+    if (kind === 'bad-chunk') {
+        const write = writer.write({ toString() { throw new Error('bad chunk'); } })
+            .then(() => 'sent', (error) => error.message);
+        stream.close({ closeCode: 3004, reason: 'first' });
+        const terminal = await closed;
+        const read = await readable.getReader().read().then(() => 'read', (error) => error.message);
+        await settle();
+        const expected = ['close:undefined:undefined'];
+        if (await write !== 'bad chunk' || terminal.error !== 'bad chunk' || read !== 'bad chunk'
+            || JSON.stringify(events) !== JSON.stringify(expected)) {
+            throw new Error(JSON.stringify({ kind, write: await write, terminal, read, events }));
+        }
+        return true;
+    }
+    const write = writer.write('a');
+    const abort = writer.abort('stop');
+    stream.close({ closeCode: 3004, reason: 'first' });
+    for (let i = 0; i < 10; i++) await nextTurn();
+    if (!complete || JSON.stringify(events) !== JSON.stringify(['send:a'])) {
+        throw new Error(`the close did not wait for the send: ${JSON.stringify(events)}`);
+    }
+    complete();
+    await write;
+    await abort;
+    const terminal = await closed;
+    await settle();
+    const expected = ['send:a', 'sent:a', 'close:3004:first'];
+    if (JSON.stringify(events) !== JSON.stringify(expected)
+        || terminal.value?.closeCode !== 3004 || terminal.value?.reason !== 'first') {
+        throw new Error(JSON.stringify({ kind, events, terminal }));
+    }
+    return true;
+};

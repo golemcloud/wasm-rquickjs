@@ -579,16 +579,23 @@ class WebSocketStream {
 
     async _send(chunk) {
         let message;
-        if (typeof chunk === 'string') {
-            message = chunk;
-        } else if (chunk instanceof ArrayBuffer) {
-            message = new Uint8Array(chunk);
-        } else if (ArrayBuffer.isView(chunk)) {
-            message = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        } else if (typeof Blob !== 'undefined' && chunk instanceof Blob) {
-            message = new Uint8Array(await chunk.arrayBuffer());
-        } else {
-            message = String(chunk);
+        try {
+            if (typeof chunk === 'string') {
+                message = chunk;
+            } else if (chunk instanceof ArrayBuffer) {
+                message = new Uint8Array(chunk);
+            } else if (ArrayBuffer.isView(chunk)) {
+                message = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+            } else if (typeof Blob !== 'undefined' && chunk instanceof Blob) {
+                message = new Uint8Array(await chunk.arrayBuffer());
+            } else {
+                message = String(chunk);
+            }
+        } catch (e) {
+            // A chunk that cannot be converted errors the writable, which then refuses a close
+            // queued on it, so the failure must release the connection itself.
+            if (this._connection) this._fail(e);
+            throw e;
         }
         const conn = this._connection;
         if (!conn) {
@@ -607,7 +614,7 @@ class WebSocketStream {
         }
     }
 
-    // A failed send fails the connection: the readable side errors and `closed` rejects, also
+    // A failed send or chunk conversion fails the connection: the readable side errors and `closed` rejects, also
     // while a receive is still pending. Later close requests settle nothing.
     _fail(err) {
         if (this._failed) return;
@@ -691,6 +698,9 @@ class WebSocketStream {
             // writes that the writable accepted before it, and the writable rejects later writes.
             // Abort and cancel close at once.
             writableStreamClose(this._writable);
+        } else if (writable === 'erroring') {
+            // A writer's abort waits for the write in flight and then closes the connection with
+            // the close request recorded above.
         } else {
             this._closeConnection(code, reason);
         }

@@ -8,4 +8,5 @@ declare module 'websocket' {
   export function testPendingIo(send: boolean, shouldFail: boolean, lateReceive: boolean): boolean;
   export function testStreamPendingIo(send: boolean, shouldFail: boolean, closeKind: string): boolean;
   export function testStreamCloseOrder(offset: number): boolean;
+  export function testStreamFailureClose(kind: string): boolean;
 }
