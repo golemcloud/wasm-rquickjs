@@ -1570,13 +1570,18 @@ export class ClientRequest extends OutgoingMessage {
                 this.destroy(new AbortError(signal.reason));
             } else {
                 const onAbort = () => {
+                    // A completed response body ends the request: an abort after it, from any
+                    // handler and in any listener order, has nothing to cancel. A response
+                    // whose body is still unfinished is cancelled.
+                    if (this._response && this._response.complete) {
+                        return;
+                    }
                     this.destroy(new AbortError(signal.reason));
                 };
                 signal.addEventListener('abort', onAbort, { once: true });
                 const removeAbort = () => signal.removeEventListener('abort', onAbort);
-                // The request closes once its response arrived. Remove the listener before the
-                // application's response close handlers run: an abort there comes after a
-                // completed response and must not fail the request.
+                // The request closes once its response arrived. The listener stays until the
+                // response closes, so an abort still cancels an unfinished body.
                 this.once('close', () => {
                     if (this._response && !this._response.destroyed) {
                         this._response.prependOnceListener('close', removeAbort);

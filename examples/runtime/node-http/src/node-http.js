@@ -151,7 +151,7 @@ export async function httpResponseCancellation(port, testCase) {
     const bufferedEof = [12, 13, 17].includes(testCase);
     const backpressure = testCase >= 14 && testCase <= 16;
     const noErrorListener = testCase >= 9 && testCase <= 11;
-    const completedBody = testCase === 6 || testCase === 19 || testCase === 21;
+    const completedBody = testCase === 6 || testCase === 19 || testCase === 21 || testCase === 22;
     const path = completedBody ? 'finite-response-body'
         : bufferedEof ? 'finite-keepalive-response-body'
         : backpressure ? 'backpressure-response-body'
@@ -159,11 +159,17 @@ export async function httpResponseCancellation(port, testCase) {
         : testCase === 8 ? 'empty-response-body' : 'pending-response-body';
     const response = await new Promise(resolve => {
         request = http.get(`http://localhost:${port}/${path}`, {
-            signal: [18, 19, 21].includes(testCase) ? abort.signal : undefined,
+            signal: [18, 19, 21, 22].includes(testCase) ? abort.signal : undefined,
         }, res => {
             // A close handler attached in the response callback, before the request closes,
             // aborts synchronously after the body completed.
             if (testCase === 21) res.on('close', () => abort.abort(new Error('in close handler')));
+            // A close handler prepended once the body ended runs before every other close
+            // handler, and aborts synchronously after the body completed.
+            if (testCase === 22) {
+                res.on('end', () => res.prependOnceListener(
+                    'close', () => abort.abort(new Error('in prepended close handler'))));
+            }
             resolve(res);
         });
         request.on('error', error => requestErrors.push(error));
@@ -192,7 +198,7 @@ export async function httpResponseCancellation(port, testCase) {
         return closes === 1 && response.complete && errors.length === 0
             && ends === (testCase === 17 ? 0 : 1) && aborts === (testCase === 17 ? 1 : 0);
     }
-    if (testCase >= 6 && testCase <= 8 || testCase === 19 || testCase === 21) {
+    if (testCase >= 6 && testCase <= 8 || testCase === 19 || testCase === 21 || testCase === 22) {
         response.on('data', chunk => { chunks += chunk.toString(); });
         await closed;
         if (testCase === 19) abort.abort(new Error('after completed body'));
