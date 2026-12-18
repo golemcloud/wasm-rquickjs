@@ -9,7 +9,7 @@ description.workspace = true
 
 [features]
 default = []
-optimize = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:wasmtime-wasi-http", "dep:wasmtime-wizer", "dep:tokio", "dep:rand_10", "dep:bytes", "names"]
+optimize = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:wasmtime-wasi-http", "dep:wasmtime-wizer", "dep:tokio", "dep:rand_10", "dep:bytes", "dep:tracing", "names"]
 names = ["dep:blake3", "dep:serde", "dep:serde_json"]
 # The Golem fork's task group hook lets tests attribute host calls the way Golem does.
 use-golem-wasmtime = ["wasmtime?/task-group-hook"]
@@ -33,7 +33,8 @@ serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 syn = { workspace = true }
 toml_edit = { workspace = true }
-tokio = { workspace = true, features = ["rt"], optional = true }
+tokio = { workspace = true, features = ["rt", "sync"], optional = true }
+tracing = { version = "0.1", optional = true }
 wasmtime = { workspace = true, features = ["async", "component-model", "component-model-async"], optional = true }
 wasmtime-wasi = { workspace = true, features = ["p3"], optional = true }
 wasmtime-wasi-http = { workspace = true, features = ["p3"], optional = true }

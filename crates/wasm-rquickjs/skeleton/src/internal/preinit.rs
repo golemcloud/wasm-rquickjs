@@ -3,11 +3,32 @@
 
 use std::fmt::{Display, Write};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static VIOLATED: AtomicBool = AtomicBool::new(false);
 static FIRST_VIOLATION: Mutex<Option<String>> = Mutex::new(None);
+static LIVE_HTTP: AtomicUsize = AtomicUsize::new(0);
+
+/// Tracks a guest-owned HTTP capability that cannot survive Wizer restoration.
+pub(crate) struct HttpHandle;
+
+impl HttpHandle {
+    pub(crate) fn track() -> Option<Self> {
+        if is_active() {
+            LIVE_HTTP.fetch_add(1, Ordering::Relaxed);
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for HttpHandle {
+    fn drop(&mut self) {
+        LIVE_HTTP.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub(crate) fn begin() {
     if ACTIVE.swap(true, Ordering::Relaxed) {
@@ -32,6 +53,11 @@ pub(crate) fn complete() {
     if VIOLATED.load(Ordering::Relaxed) {
         trap();
     }
+    assert_eq!(
+        LIVE_HTTP.load(Ordering::Relaxed),
+        0,
+        "Cannot snapshot live HTTP requests or response bodies; finish the request and consume or cancel the response body during module initialization"
+    );
     // Restore the default hook so the snapshot and restored agents keep it.
     drop(std::panic::take_hook());
     ACTIVE.store(false, Ordering::Relaxed);

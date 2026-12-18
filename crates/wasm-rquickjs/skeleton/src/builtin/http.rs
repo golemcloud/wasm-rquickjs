@@ -292,7 +292,7 @@ pub struct HttpRequest {
     /// The outgoing request built by `initSend`, held until `sendRequest` moves it into the
     /// `wasi:http/client.send` future. Only used by the streaming request body path.
     #[qjs(skip_trace)]
-    pending_request: Option<Request>,
+    pending_request: Option<(Request, Option<crate::internal::preinit::HttpHandle>)>,
     /// The request body stream writer created by `initSend`, handed to the body writer returned
     /// by `initRequestBody`. Only used by the streaming request body path.
     #[qjs(skip_trace)]
@@ -301,6 +301,8 @@ pub struct HttpRequest {
     /// returned by `initRequestBody`. Only used by the streaming request body path.
     #[qjs(skip_trace)]
     trailers_tx: Option<TrailersWriter>,
+    #[qjs(skip_trace)]
+    preinit_upload: Option<crate::internal::preinit::HttpHandle>,
     /// The in-flight `wasi:http/client.send` future created by `sendRequest` and awaited by
     /// `receiveResponse`. Only used by the streaming request body path.
     #[qjs(skip_trace)]
@@ -355,6 +357,7 @@ impl HttpRequest {
             pending_request: None,
             body_tx: None,
             trailers_tx: None,
+            preinit_upload: None,
             send_future: None,
         })
     }
@@ -422,7 +425,6 @@ impl HttpRequest {
     /// JS loop, which creates a fresh `HttpRequest` per attempt, so this method only sets up one
     /// request.
     pub fn init_send<'js>(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<()> {
-        crate::internal::preinit::check("HTTP request", "remote endpoint");
         // Validate mode constraints before sending, mirroring the buffered `simple_send` path so
         // that the public `fetch` contract (e.g. rejecting `no-cors` with an unsafe method) does
         // not depend on whether the request body is buffered or a `ReadableStream`.
@@ -461,9 +463,10 @@ impl HttpRequest {
             &path_with_query,
         )?;
 
-        self.pending_request = Some(request);
+        self.pending_request = Some((request, crate::internal::preinit::HttpHandle::track()));
         self.body_tx = Some(body_tx);
         self.trailers_tx = Some(trailers_tx);
+        self.preinit_upload = crate::internal::preinit::HttpHandle::track();
         Ok(())
     }
 
@@ -477,6 +480,7 @@ impl HttpRequest {
             (Some(body_tx), Some(trailers_tx)) => Ok(WrappedRequestBodyWriter {
                 body_tx: Some(body_tx),
                 trailers_tx: Some(trailers_tx),
+                preinit_handle: self.preinit_upload.take(),
             }),
             _ => Err(Exception::throw_message(
                 &ctx,
@@ -489,7 +493,7 @@ impl HttpRequest {
     /// request (with its body stream reader) and is awaited later by `receiveResponse`; the body
     /// chunk writes and this future make progress concurrently on the shared async executor.
     pub fn send_request<'js>(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<()> {
-        let Some(request) = self.pending_request.take() else {
+        let Some((request, handle)) = self.pending_request.take() else {
             return Err(Exception::throw_message(
                 &ctx,
                 "HTTP request has not been initialized for sending",
@@ -498,7 +502,10 @@ impl HttpRequest {
         // The request starts when the future is first polled; it belongs to the custom
         // invocation context of this JavaScript call.
         self.send_future = Some(Box::pin(
-            crate::internal::custom_invocation_context::scoped(wasip3::http::client::send(request)),
+            crate::internal::custom_invocation_context::scoped(async move {
+                let _handle = handle;
+                wasip3::http::client::send(request).await
+            }),
         ));
         Ok(())
     }
@@ -535,7 +542,7 @@ impl HttpRequest {
 
         let response = send_future
             .await
-            .map_err(|e| Exception::throw_message(&ctx, &format!("HTTP request failed: {e:?}")))?;
+            .map_err(|error| throw_send_error(&ctx, &error, &self.method, &self.url))?;
 
         let status = response.get_status_code();
         let resp_headers = fields_to_pairs(&response.get_headers());
@@ -604,7 +611,6 @@ impl HttpRequest {
     }
 
     async fn simple_send_inner<'js>(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<HttpResponse> {
-        crate::internal::preinit::check("HTTP request", "remote endpoint");
         // Validate mode constraints. The streaming request-body path
         // performs the same validation in `init_send`.
         self.validate_request_mode(&ctx)?;
@@ -762,11 +768,12 @@ impl HttpRequest {
 async fn send_once(
     ctx: &Ctx<'_>,
     url: &Url,
-    method: &str,
+    method_name: &str,
     headers: &[(String, String)],
     body: Option<Vec<u8>>,
 ) -> rquickjs::Result<Response> {
-    let method = parse_method(method);
+    let _handle = crate::internal::preinit::HttpHandle::track();
+    let method = parse_method(method_name);
     let scheme = parse_scheme(url.scheme());
     let authority = url_authority(url);
     let path_with_query = url_path_with_query(url);
@@ -817,10 +824,15 @@ async fn send_once(
         }
     };
 
-    let response = response
-        .map_err(|e| Exception::throw_message(ctx, &format!("HTTP request failed: {e:?}")))?;
+    let response =
+        response.map_err(|error| throw_send_error(ctx, &error, method_name, url.as_str()))?;
 
     Ok(response)
+}
+
+fn throw_send_error(ctx: &Ctx<'_>, error: &ErrorCode, method: &str, url: &str) -> rquickjs::Error {
+    let message = super::http_body::request_error(error, method, url);
+    Exception::throw_message(ctx, &format!("HTTP request failed: {message}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -837,6 +849,8 @@ pub struct WrappedRequestBodyWriter {
     body_tx: Option<StreamWriter<u8>>,
     #[qjs(skip_trace)]
     trailers_tx: Option<TrailersWriter>,
+    #[qjs(skip_trace)]
+    preinit_handle: Option<crate::internal::preinit::HttpHandle>,
 }
 
 impl Default for WrappedRequestBodyWriter {
@@ -852,6 +866,7 @@ impl WrappedRequestBodyWriter {
         Self {
             body_tx: None,
             trailers_tx: None,
+            preinit_handle: None,
         }
     }
 
@@ -890,14 +905,14 @@ impl WrappedRequestBodyWriter {
     /// dropping the trailers writer resolves it to the default `Ok(None)` (no trailers), together
     /// signaling the end of the request body to the transport.
     pub fn finish_body<'js>(&mut self, _ctx: Ctx<'js>) -> rquickjs::Result<()> {
-        self.body_tx = None;
-        self.trailers_tx = None;
+        self.abort_body();
         Ok(())
     }
 
     pub fn abort_body(&mut self) {
         self.body_tx = None;
         self.trailers_tx = None;
+        self.preinit_handle = None;
     }
 }
 
