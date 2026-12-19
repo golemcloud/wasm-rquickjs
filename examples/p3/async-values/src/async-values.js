@@ -163,12 +163,59 @@ export async function takeFuture(f) {
 
 let retainedUnobservedFuture;
 
+export function inspectFutureSync(f) {
+  try { f.weak(); } catch (error) {
+    if (error instanceof TypeError) return true;
+    throw error;
+  }
+  return false;
+}
+
+export function scheduleUnownedGate(gateId) {
+  setTimeout(async () => { await observer.gate(gateId); }, 0);
+}
+
+export function inspectWeakBeforeReturn(f) {
+  f.weak().then(() => observer.cleanupComplete());
+  return 42;
+}
+
 export function inspectFuture(mode, f) {
   if (mode === 0) {
     retainedUnobservedFuture = f;
     return 42;
   }
   if (mode === 1) return f;
+  if (mode === 3) {
+    f.weak().weak().then(() => observer.cleanupComplete(), () => observer.cleanupComplete());
+    return 42;
+  }
+  if (mode === 5) {
+    const result = f.then(value => value);
+    try { f.weak(); } catch (error) {
+      if (error instanceof TypeError) return result;
+      throw error;
+    }
+    throw new Error('observed future became weak');
+  }
+  if (mode === 6) {
+    retainedUnobservedFuture = f.weak();
+    return 42;
+  }
+  if (mode === 7) {
+    try { retainedUnobservedFuture.then(() => {}); } catch (error) {
+      if (error instanceof TypeError) return 43;
+      throw error;
+    }
+    throw new Error('finished invocation future was observed');
+  }
+  if (mode === 8 || mode === 9) {
+    retainedUnobservedFuture = f;
+    f.weak().then(() => observer.cleanupComplete());
+    setTimeout(async () => { await observer.gate(0); }, 0);
+    return 42;
+  }
+  if (mode === 4) f.weak();
   return (async () => {
     const first = await f.then(value => value + 1);
     const [second, third] = await Promise.all([f, f]);
@@ -177,6 +224,22 @@ export function inspectFuture(mode, f) {
     const fifth = await f.catch(() => 999);
     return first + 2 * second + 3 * third + 4 * fourth + 5 * fifth + finallyCalls;
   })();
+}
+
+// Returns a stream whose last item is the value of a weak signal. The host reads the stream only
+// after it sent the signal, so the producer waits with its first item until then.
+export async function runWeakSignalStream(signal) {
+  const received = new Promise(resolve => {
+    signal.weak().then(value => {
+      observer.cleanupComplete();
+      resolve(value);
+    });
+  });
+  async function* items() {
+    yield 1;
+    yield await received;
+  }
+  return items();
 }
 
 // Receives a component `stream<u8>` from the host, exposed to JS as an async-iterable.

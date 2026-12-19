@@ -899,6 +899,10 @@ IncomingMessage.prototype._destroy = function _destroy(err, cb) {
     if (this._nativeRes && typeof this._nativeRes.discardBody === 'function') {
         this._nativeRes.discardBody();
     }
+    if (!this.complete && this.req) {
+        // A connection whose response was cut off cannot be reused.
+        this.req.shouldKeepAlive = false;
+    }
     if (!this.complete && this.req && !this.req.destroyed) {
         this.req.destroy(this._bodyReadFailed ? undefined : err);
     }
@@ -1548,6 +1552,8 @@ export class ClientRequest extends OutgoingMessage {
         this._nativeAbortDeferred = false;
         this._hasCustomLookup = typeof options.lookup === 'function';
         this._response = null;
+        this._responseSettled = false;
+        this._destroyTickPending = false;
         this._joinDuplicateHeaders = !!options.joinDuplicateHeaders;
 
         this._initializeCustomConnection(options);
@@ -1573,9 +1579,10 @@ export class ClientRequest extends OutgoingMessage {
                     this.destroy(new AbortError(signal.reason));
                 };
                 signal.addEventListener('abort', onAbort, { once: true });
-                this.once('close', () => {
-                    signal.removeEventListener('abort', onAbort);
-                });
+                // As in Node, the listener lives until the request closes, which is after its
+                // response ended. Once the response ended the request is destroyed, so a later
+                // abort does nothing.
+                this.once('close', () => signal.removeEventListener('abort', onAbort));
             }
         }
 
@@ -1592,6 +1599,36 @@ export class ClientRequest extends OutgoingMessage {
 
     _implicitHeader() {
         this._refreshHeaderString();
+    }
+
+    // Node's responseOnEnd. A keep-alive request is done once its response ended: a later destroy
+    // or abort has nothing to cancel, and it closes, freeing its socket, a tick later. Any other
+    // request closes with its connection, after the response closed, so until then an abort
+    // still fails it.
+    _onResponseEnd() {
+        // The request's timeout no longer applies once its response ended.
+        if (this.socket && this.timeoutCb) {
+            this.socket.removeListener('timeout', this.timeoutCb);
+        }
+        if (this.shouldKeepAlive) {
+            this.destroyed = true;
+            process.nextTick(() => this._settleResponse());
+        }
+    }
+
+    // Closes the request after its response ended or closed, then frees its socket. A request
+    // that the application destroyed reports its own close after its error.
+    _settleResponse() {
+        if (this._responseSettled) {
+            return;
+        }
+        this._responseSettled = true;
+        this.destroyed = true;
+        // A pending destroy reports its error first, then this close.
+        if (!this._destroyTickPending) {
+            this._emitCloseOnce();
+        }
+        this._cleanupMockSocket();
     }
 
     _emitCloseOnce() {
@@ -1704,8 +1741,13 @@ export class ClientRequest extends OutgoingMessage {
         this._header = rendered;
     }
 
+    // As in Node: an agent that reuses sockets keeps the request alive. Node's global agent does
+    // (keepAlive since Node 19), as does any agent with keepAlive or a finite maxSockets. The
+    // fresh agent of an `agent: false` request does not.
     _computeShouldKeepAliveFromAgent() {
-        return this.agent !== false;
+        const agent = this.agent;
+        return !!agent
+            && (agent === globalAgent || !!agent.keepAlive || Number.isFinite(agent.maxSockets));
     }
 
     _refreshShouldKeepAlive() {
@@ -2054,11 +2096,13 @@ export class ClientRequest extends OutgoingMessage {
                             socket.once('error', onFreeSocketError);
                             socket._freeSocketErrorListener = onFreeSocketError;
 
-                            socket.emit('free');
+                            // As in Node, the agent hears of the free socket before the
+                            // socket's own listeners do.
                             agent.emit('free', socket, {
                                 host: this.hostname,
                                 port: this.port,
                             });
+                            socket.emit('free');
                             return;
                         }
                     }
@@ -2162,17 +2206,26 @@ export class ClientRequest extends OutgoingMessage {
                 }
                 this._response = res;
                 res.req = this;
+                // Registered before the application's handlers, as Node's responseOnEnd is: the
+                // request ends with its response, not when the headers arrive.
+                res.once('end', () => this._onResponseEnd());
+                res.once('close', () => process.nextTick(() => this._settleResponse()));
                 const responseHandled = this.emit('response', res);
+                // As in Node, whose parser completes a body-less response right after this event.
+                if (this.method === 'HEAD' || res._hasNoBody()) {
+                    res.complete = true;
+                }
 
+                // A destroy or abort in a handler already drains or tears down the response.
                 if (this.aborted || this.destroyed) {
-                    if (res.complete) res._dump();
-                    else res.destroy();
                     return;
                 }
 
                 if (!responseHandled) {
                     res._dump();
                 }
+                // The response's end or close closes the request and frees its socket.
+                return;
             }
 
         } catch (err) {
@@ -2186,27 +2239,15 @@ export class ClientRequest extends OutgoingMessage {
         this._emitCloseOnce();
     }
 
+    // As in Node: abort reports 'abort' even after the request ended or was destroyed, and
+    // otherwise destroys it.
     abort() {
-        if (this.aborted || this.destroyed) {
+        if (this.aborted) {
             return;
         }
-
         this.aborted = true;
-        this.destroyed = true;
-        this._abortNativeRequest();
-        if (this._response) {
-            if (this._response.complete) {
-                this._response._dump();
-            } else {
-                const error = new Error('aborted');
-                error.code = 'ECONNRESET';
-                this._response.destroy(error);
-            }
-        }
-        process.nextTick(() => {
-            this.emit('abort');
-            this._emitCloseOnce();
-        });
+        process.nextTick(() => this.emit('abort'));
+        this.destroy();
     }
 
     destroy(error) {
@@ -2215,17 +2256,23 @@ export class ClientRequest extends OutgoingMessage {
         this.destroyed = true;
 
         this._abortNativeRequest();
-        if (this._response && !this._response.destroyed) {
-            if (this._response.complete) {
-                this._response._dump();
-            } else {
-                const responseError = new Error('aborted');
-                responseError.code = 'ECONNRESET';
-                this._response.destroy(responseError);
-            }
+        const response = this._response;
+        // As in Node, a received body is drained and the request closes once the response
+        // settles; an unfinished one is torn down after the request's error, and the request
+        // closes with it. A response that the application destroyed closes first.
+        const closesNow = !response || this._responseSettled
+            || (!response.complete && !response.destroyed);
+        if (response && !response.destroyed && response.complete) {
+            response._dump();
         }
+        if (!response || !response.complete) {
+            // A connection whose response was cut off cannot be reused.
+            this.shouldKeepAlive = false;
+        }
+        // Node reports a hang-up only for a request that had a socket; an abort before then
+        // just closes it.
         if (!error && !this._response && !this._transportRejected &&
-            !this._requestErrorEmitted) {
+            !this._requestErrorEmitted && !(this.aborted && !this.socket)) {
             // Request destroyed before receiving a response — emit ECONNRESET
             // matching Node.js behavior for destroyed pending requests.
             error = new Error('socket hang up');
@@ -2234,19 +2281,27 @@ export class ClientRequest extends OutgoingMessage {
 
         // Defer error/close to nextTick so callers can attach listeners
         // after construction (e.g., pre-aborted AbortSignal case).
-        if (error) {
-            process.nextTick(() => {
-                if (!this._requestErrorEmitted) {
-                    this._requestErrorEmitted = true;
-                    this.emit('error', error);
+        this._destroyTickPending = true;
+        process.nextTick(() => {
+            this._destroyTickPending = false;
+            if (error && !this._requestErrorEmitted) {
+                this._requestErrorEmitted = true;
+                this.emit('error', error);
+            }
+            if (response && !response.destroyed) {
+                if (!response.complete) {
+                    const responseError = new Error('aborted');
+                    responseError.code = 'ECONNRESET';
+                    response.destroy(responseError);
+                } else {
+                    // Completed after the destroy, as a body-less response does.
+                    response._dump();
                 }
+            }
+            if (closesNow || this._responseSettled) {
                 this._emitCloseOnce();
-            });
-        } else {
-            process.nextTick(() => {
-                this._emitCloseOnce();
-            });
-        }
+            }
+        });
         return this;
     }
 }

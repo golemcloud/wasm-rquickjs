@@ -4,6 +4,7 @@ package test:custom-invocation-context;
 interface effects {
   effect: async func(label: string, delay-ms: u32);
   sync-effect: func(label: string);
+  observe: func(label: string, ready: bool) -> future<u32>;
   exchange-count: func() -> u32;
 }
 
@@ -16,4 +17,6 @@ world custom-invocation-context {
   export run-plain: async func() -> string;
   export run-edge-cases: async func() -> string;
   export run-first-scope: async func() -> string;
+  export run-weak: async func() -> string;
+  export close-weak-scope: async func() -> string;
 }
