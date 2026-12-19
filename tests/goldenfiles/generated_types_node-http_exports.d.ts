@@ -8,6 +8,7 @@ declare module 'node-http' {
   export function httpRequestBodyCompletion(): boolean;
   export function httpAbortIsolation(): boolean;
   export function httpResponseCancellation(port: number, testCase: number): boolean;
+  export function httpAbortSignalMatrix(port: number, scenario: number, keepAlive: boolean): string;
   export function httpResponseLifecycle(): boolean;
   export function httpResponseRepeatedEndCallbacks(): boolean;
   export function httpResponsePostCloseWrites(): boolean;
