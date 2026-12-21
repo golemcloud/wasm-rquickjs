@@ -260,6 +260,10 @@ async fn node_http_agent_release(
         ("maxSockets", queued),
         ("maxTotalSockets", queued),
         ("throw", "handler failed,free,pooled:1"),
+        (
+            "throwOnClose",
+            "queued:1,close failed,new,destroyed:true,pooled:0",
+        ),
     ] {
         let (result, _) = invoke_and_capture_output(
             compiled.wasm_path(),

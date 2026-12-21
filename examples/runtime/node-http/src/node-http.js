@@ -122,10 +122,14 @@ export async function httpBufferedRequestFin(testCase) {
 
 export async function httpAgentRelease(port, scenario) {
     const throwing = scenario === 'throw';
-    const agent = new http.Agent({ keepAlive: true, [throwing ? 'maxSockets' : scenario]: 1 });
+    const throwOnClose = scenario === 'throwOnClose';
+    const agent = new http.Agent(throwOnClose ? { maxTotalSockets: 1 }
+        : { keepAlive: true, [throwing ? 'maxSockets' : scenario]: 1 });
     const options = { host: '127.0.0.1', port, path: '/todos', agent };
     const turn = () => new Promise(resolve => setImmediate(resolve));
     const trace = [];
+    const onException = err => trace.push(err.message);
+    let deadline;
     agent.on('free', () => trace.push('free'));
     try {
         if (throwing) {
@@ -141,9 +145,14 @@ export async function httpAgentRelease(port, scenario) {
                 http.get(options, resolve).on('error', reject);
             });
             const firstSocket = first.socket;
+            if (throwOnClose) {
+                process.once('uncaughtException', onException);
+                first.req.once('close', () => { throw new Error('close failed'); });
+            }
             // Give the agent a turn to process headers while the body remains unread.
             await turn();
             const second = new Promise((resolve, reject) => {
+                deadline = setTimeout(() => reject(new Error(`second request stalled: ${trace}`)), 10000);
                 const req = http.request({ ...options, method: 'POST', path: '/echo' }, res => {
                     res.once('close', resolve);
                     res.resume();
@@ -159,11 +168,14 @@ export async function httpAgentRelease(port, scenario) {
             trace.push(`queued:${Object.values(agent.requests).flat().length}`);
             first.resume();
             await second;
+            if (throwOnClose) trace.push(`destroyed:${firstSocket.destroyed}`);
         }
         await turn();
         trace.push(`pooled:${Object.values(agent.freeSockets).flat().length}`);
         return trace.join(',');
     } finally {
+        clearTimeout(deadline);
+        if (throwOnClose) process.removeListener('uncaughtException', onException);
         agent.destroy();
     }
 }

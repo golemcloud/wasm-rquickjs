@@ -1625,11 +1625,14 @@ export class ClientRequest extends OutgoingMessage {
         }
         this._responseSettled = true;
         this.destroyed = true;
-        // A pending destroy reports its error first, then this close.
-        if (!this._destroyTickPending) {
-            this._emitCloseOnce();
+        try {
+            // A pending destroy reports its error first, then this close.
+            if (!this._destroyTickPending) {
+                this._emitCloseOnce();
+            }
+        } finally {
+            this._cleanupMockSocket();
         }
-        this._cleanupMockSocket();
     }
 
     _emitCloseOnce() {
@@ -2211,8 +2214,11 @@ export class ClientRequest extends OutgoingMessage {
                 // to the response before calling application code, even if it throws.
                 responseDone = new Promise(resolve => {
                     const settle = () => {
-                        this._settleResponse();
-                        resolve();
+                        try {
+                            this._settleResponse();
+                        } finally {
+                            resolve();
+                        }
                     };
                     res.once('end', () => this._onResponseEnd(settle));
                     res.once('close', () => process.nextTick(settle));
