@@ -100,6 +100,24 @@ async fn engine_gc_typed_buffers(
 }
 
 #[test]
+async fn engine_gc_prepare_capture_zeroes_collected_buffers(
+    #[tagged_as("engine_gc")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    let mut instance = TestInstance::new(compiled.wasm_path()).await?;
+    // A 1 MiB buffer holds 256 pattern pages while the garbage cycle is uncollected.
+    assert_eq!(
+        invoke(&mut instance, "fill-cyclic-garbage").await?,
+        Some(Val::U32(256))
+    );
+    assert_eq!(invoke(&mut instance, "prepare-capture").await?, None);
+    assert_eq!(
+        invoke(&mut instance, "pattern-pages").await?,
+        Some(Val::U32(0))
+    );
+    Ok(())
+}
+
+#[test]
 async fn engine_gc_accounting(
     #[tagged_as("engine_gc")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {

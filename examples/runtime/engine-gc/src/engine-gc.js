@@ -296,3 +296,16 @@ export async function retainedHeap() {
     assert.ok(after[3] > before[3], 'large retained heaps must still collect garbage');
     return JSON.stringify({ before, after });
 }
+
+// Only garbage collection frees this cycle, so `prepare-capture` decides when its buffer is freed.
+// The test-observability scanner computes the same per-page pattern without storing a copy.
+export function fillCyclicGarbage() {
+    const owner = { bytes: new Uint8Array(MiB) };
+    owner.self = owner;
+    for (let i = 0; i < MiB; i++) owner.bytes[i] = ((i % 4096) * 167 + 13) & 255;
+    return globalThis.__wasm_rquickjs_count_pattern_pages();
+}
+
+export function patternPages() {
+    return globalThis.__wasm_rquickjs_count_pattern_pages();
+}

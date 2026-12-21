@@ -55,12 +55,39 @@ mod observability {
         ]
     }
 
+    /// Counts the 4096-byte runs of linear memory, at 8-byte aligned addresses, that hold the
+    /// pattern `(i * 167 + 13) as u8`. It computes the pattern as it reads, so the scan itself
+    /// stores no copy of it.
+    fn count_pattern_pages() -> u32 {
+        const PAGE: usize = 4096;
+        let pattern = |i: usize| (i * 167 + 13) as u8;
+        // SAFETY: Every address below the memory size is readable in wasm32 linear memory. The
+        // reads are volatile because they may inspect freed blocks.
+        let byte = |address: usize| unsafe { std::ptr::read_volatile(address as *const u8) };
+        let end = core::arch::wasm32::memory_size(0) * 65536;
+        let mut count = 0;
+        let mut address = 8;
+        while address + PAGE <= end {
+            if (0..PAGE).all(|i| byte(address + i) == pattern(i)) {
+                count += 1;
+                address += PAGE;
+            } else {
+                address += 8;
+            }
+        }
+        count
+    }
+
     pub(super) fn install(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         ctx.store_userdata(Counter(Rc::new(Cell::new(0)))).unwrap();
         let global = ctx.globals();
         global.set(
             "__wasm_rquickjs_gc_snapshot",
             Function::new(ctx.clone(), snapshot)?,
+        )?;
+        global.set(
+            "__wasm_rquickjs_count_pattern_pages",
+            Function::new(ctx.clone(), count_pattern_pages)?,
         )?;
         global.set(
             "__wasm_rquickjs_new_gc_probe",

@@ -13,4 +13,6 @@ world engine-gc {
   export failed-imports: func() -> bool;
   export shared-body-errors: func() -> bool;
   export typed-buffers: func() -> bool;
+  export fill-cyclic-garbage: func() -> u32;
+  export pattern-pages: func() -> u32;
 }
