@@ -559,8 +559,14 @@ class WebSocketStream {
                 close() {
                     return self._closeConnection(1000, '');
                 },
-                abort(reason) {
-                    return self._closeConnection(1000, reason ? String(reason) : '');
+                async abort(reason) {
+                    let text = '';
+                    try {
+                        if (!self._closeRequest && reason) text = String(reason);
+                    } finally {
+                        // Release the connection even if the abort reason cannot be converted.
+                        await self._closeConnection(1000, text);
+                    }
                 }
             });
 

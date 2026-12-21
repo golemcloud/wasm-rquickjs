@@ -334,11 +334,8 @@ export const testStreamCloseOrder = async (offset) => {
     return true;
 };
 
-// Drives the writable against a stub connection and fails it in one of two ways. `bad-chunk`
-// writes a chunk whose conversion throws and then closes the stream: the failure must settle
-// `closed` and the readable and release the native connection. `abort-held-send` aborts the
-// writer while a send is in flight and then closes the stream: the native close must wait for
-// the send, and the public close decides the close code and reason.
+// Conversion failures must not strand the connection. When an abort waits for a send,
+// a public close recorded during that wait decides the close code and reason.
 export const testStreamFailureClose = async (kind) => {
     const stream = new WebSocketStream('ws://localhost:9999/echo');
     const { readable, writable } = await stream.opened;
@@ -379,8 +376,17 @@ export const testStreamFailureClose = async (kind) => {
         }
         return true;
     }
+    const read = readable.getReader().read();
+    if (kind === 'abort-alone') {
+        const error = await writer.abort(Object.create(null)).catch(e => e);
+        const terminal = await closed;
+        return error instanceof TypeError && (await read).done
+            && terminal.value?.closeCode === 1000 && terminal.value.reason === '';
+    }
     const write = writer.write('a');
-    const abort = writer.abort('stop');
+    const abort = writer.abort(kind === 'abort-unprintable' ? Object.create(null) : {
+        toString() { events.push('converted'); return 'stop'; },
+    });
     stream.close({ closeCode: 3004, reason: 'first' });
     for (let i = 0; i < 10; i++) await nextTurn();
     if (!complete || JSON.stringify(events) !== JSON.stringify(['send:a'])) {
@@ -390,6 +396,7 @@ export const testStreamFailureClose = async (kind) => {
     await write;
     await abort;
     const terminal = await closed;
+    if (!(await read).done) throw new Error('pending read did not end on close');
     await settle();
     const expected = ['send:a', 'sent:a', 'close:3004:first'];
     if (JSON.stringify(events) !== JSON.stringify(expected)

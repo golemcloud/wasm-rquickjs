@@ -323,6 +323,14 @@ async fn websocket_stream_failure_close(
             "abort-held-send",
             WsSentMessage::Close(Some(3004), Some("first".to_string())),
         ),
+        (
+            "abort-unprintable",
+            WsSentMessage::Close(Some(3004), Some("first".to_string())),
+        ),
+        (
+            "abort-alone",
+            WsSentMessage::Close(Some(1000), Some(String::new())),
+        ),
     ] {
         let mut instance = TestInstance::from_golem_prepared(&prepared).await?;
         // Holds the receive until a native close releases the connection.
