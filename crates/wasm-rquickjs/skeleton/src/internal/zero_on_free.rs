@@ -4,8 +4,9 @@
 //! it. A host that captures the memory of an idle component then stores those stale bytes. After
 //! zeroing, the pages of a large freed block are zero, apart from the free-list metadata that the
 //! system allocator writes at the start of the block. QuickJS allocates through this allocator too,
-//! because the runtime uses `RustAllocator`.
+//! through [`QuickJsAllocator`].
 
+use rquickjs::allocator::{Allocator, RustAllocator};
 use std::alloc::{GlobalAlloc, Layout, System};
 
 /// Blocks of this size or larger are zeroed before they are freed. Smaller blocks are freed as
@@ -41,7 +42,9 @@ unsafe impl GlobalAlloc for ZeroLargeFrees {
         }
         // The system realloc frees a block that it moves or shrinks without zeroing the freed
         // bytes, so a large block always moves through `dealloc`.
-        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+            return std::ptr::null_mut();
+        };
         let new_ptr = unsafe { self.alloc(new_layout) };
         if !new_ptr.is_null() {
             unsafe {
@@ -50,5 +53,53 @@ unsafe impl GlobalAlloc for ZeroLargeFrees {
             }
         }
         new_ptr
+    }
+}
+
+/// The QuickJS runtime's allocator: rquickjs's `RustAllocator` over the global allocator, with the
+/// requested sizes checked first.
+///
+/// `RustAllocator` adds its header to the requested size and builds the `Layout` without a check.
+/// A size near `isize::MAX`, such as a resizable `ArrayBuffer` grown to `INT32_MAX` bytes on
+/// wasm32, then breaks the `Layout` contract before anything is allocated. This allocator returns
+/// null for such a size instead, and QuickJS reports it as out of memory.
+pub(crate) struct QuickJsAllocator;
+
+/// An upper bound of the header and the rounding that `RustAllocator` adds to a requested size.
+const RUST_ALLOCATOR_OVERHEAD: usize = 2 * align_of::<u64>();
+
+fn fits_rust_allocator(size: usize) -> bool {
+    size.checked_add(RUST_ALLOCATOR_OVERHEAD)
+        .is_some_and(|size| Layout::from_size_align(size, align_of::<u64>()).is_ok())
+}
+
+unsafe impl Allocator for QuickJsAllocator {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        if !fits_rust_allocator(size) {
+            return std::ptr::null_mut();
+        }
+        RustAllocator.alloc(size)
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        if !count.checked_mul(size).is_some_and(fits_rust_allocator) {
+            return std::ptr::null_mut();
+        }
+        RustAllocator.calloc(count, size)
+    }
+
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        unsafe { RustAllocator.dealloc(ptr) }
+    }
+
+    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        if !fits_rust_allocator(new_size) {
+            return std::ptr::null_mut();
+        }
+        unsafe { RustAllocator.realloc(ptr, new_size) }
+    }
+
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        unsafe { RustAllocator::usable_size(ptr) }
     }
 }
