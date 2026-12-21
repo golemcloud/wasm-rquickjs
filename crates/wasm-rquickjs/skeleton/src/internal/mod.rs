@@ -15,6 +15,7 @@ pub(crate) mod promise_hook;
 pub(crate) mod runtime_services;
 #[cfg(feature = "typescript-runtime")]
 pub(crate) mod typescript;
+mod zero_on_free;
 pub use error_formatting::{
     format_caught_error, format_js_exception, try_format_js_error, try_format_tagged_error,
 };

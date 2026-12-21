@@ -241,6 +241,12 @@ fn generate_guest_impl(
                             crate::internal::wizer_restore_v1();
                         }
                     });
+                } else if interface.is_none() && name == crate::wit::PREPARE_CAPTURE_EXPORT {
+                    func_impls.push(quote! {
+                        fn prepare_capture() {
+                            crate::internal::prepare_capture();
+                        }
+                    });
                 } else if name == "wizer-initialize" {
                     // wizer-initialize calls directly into the skeleton's
                     // pre-init function instead of dispatching to JS

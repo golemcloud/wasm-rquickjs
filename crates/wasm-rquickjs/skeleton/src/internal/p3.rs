@@ -1117,6 +1117,22 @@ pub async fn wizer_initialize() {
     super::preinit::complete();
 }
 
+/// Runs one QuickJS garbage collection on the shared runtime, so that a host captures a smaller
+/// memory image of an idle component. It runs no JavaScript: it drains no promise jobs, and
+/// `FinalizationRegistry` callbacks that the collection queues run at the next JavaScript entry
+/// point. It does nothing before the runtime is initialized or while another task holds the
+/// runtime.
+#[allow(static_mut_refs)]
+pub fn prepare_capture() {
+    use futures::FutureExt;
+
+    if !matches!(unsafe { INIT }, InitState::Done) {
+        return;
+    }
+    let state = unsafe { STATE.as_ref() }.expect("initialized runtime has no state");
+    let _ = state.rt.run_gc().now_or_never();
+}
+
 pub fn acquire_js_resource<'js>(ctx: &Ctx<'js>, resource: Object<'js>) -> rquickjs::Result<usize> {
     super::runtime_services::acquire_exported_resource(
         ctx,
