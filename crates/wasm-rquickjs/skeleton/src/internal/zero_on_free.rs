@@ -10,7 +10,8 @@ use rquickjs::allocator::{Allocator, RustAllocator};
 use std::alloc::{GlobalAlloc, Layout, System};
 
 /// Blocks of this size or larger are zeroed before they are freed. Smaller blocks are freed as
-/// they are: they are frequent, and each one covers at most a part of a page.
+/// they are, because they are frequent and zeroing every small free costs more than it saves. A
+/// freed block under this size can still leave whole 4 KiB pages dirty with stale bytes.
 const ZERO_ON_FREE_MIN_SIZE: usize = 64 * 1024;
 
 struct ZeroLargeFrees;

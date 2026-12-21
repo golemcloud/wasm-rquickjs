@@ -310,11 +310,26 @@ export function releaseLargeBuffer() {
     largeBuffer = undefined;
 }
 
-export function resizeBeyondAddressSpace() {
-    const buffer = new ArrayBuffer(64 * 1024, { maxByteLength: 0x7fffffff });
+export function resizeBeyondAddressSpace(initial) {
+    const buffer = new ArrayBuffer(initial, { maxByteLength: 0x7fffffff });
     new Uint8Array(buffer).fill(7);
     assert.throws(() => buffer.resize(0x7fffffff));
-    assert.equal(buffer.byteLength, 64 * 1024);
-    assert.equal(new Uint8Array(buffer)[64 * 1024 - 1], 7);
+    assert.equal(buffer.byteLength, initial);
+    assert.equal(new Uint8Array(buffer)[initial - 1], 7);
     return true;
+}
+
+// The host inspects the blocks that resizing this buffer frees.
+let resizableBuffer;
+
+export function allocateResizableBuffer() {
+    resizableBuffer = new ArrayBuffer(MiB, { maxByteLength: 4 * MiB });
+    const bytes = new Uint8Array(resizableBuffer);
+    for (let i = 0; i < MiB; i++) bytes[i] = (i * 167 + 13) & 255;
+    return globalThis.__wasm_rquickjs_array_buffer_address(resizableBuffer);
+}
+
+export function resizeResizableBuffer(length) {
+    resizableBuffer.resize(length);
+    return globalThis.__wasm_rquickjs_array_buffer_address(resizableBuffer);
 }
