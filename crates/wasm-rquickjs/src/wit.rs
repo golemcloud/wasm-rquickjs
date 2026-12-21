@@ -5,8 +5,6 @@ use wit_parser::Resolve;
 
 pub(crate) const WIZER_RESTORE_CAPABILITY: &str = "wasm-rquickjs-wizer-restore-v1";
 pub(crate) const WIZER_SOURCE_INITIALIZER: &str = "wizer-initialize-with-source";
-/// The world-level export through which a host prepares an idle component for a memory capture.
-pub(crate) const PREPARE_CAPTURE_EXPORT: &str = "prepare-capture";
 
 /// The world-level import that supplies `@composition` JavaScript modules.
 pub(crate) const GET_SCRIPT_IMPORT: &str = "get-script";
@@ -40,7 +38,6 @@ pub fn add_wizer_init_export(
         // Only templates with the matching runtime restore implementation opt in
         // to deterministic optimizer entropy and clocks.
         world.function_export(StandaloneFunc::new(WIZER_RESTORE_CAPABILITY, false));
-        world.function_export(StandaloneFunc::new(PREPARE_CAPTURE_EXPORT, false));
     })
 }
 

@@ -297,15 +297,24 @@ export async function retainedHeap() {
     return JSON.stringify({ before, after });
 }
 
-// Only garbage collection frees this cycle, so `prepare-capture` decides when its buffer is freed.
-// The test-observability scanner computes the same per-page pattern without storing a copy.
-export function fillCyclicGarbage() {
-    const owner = { bytes: new Uint8Array(MiB) };
-    owner.self = owner;
-    for (let i = 0; i < MiB; i++) owner.bytes[i] = ((i % 4096) * 167 + 13) & 255;
-    return globalThis.__wasm_rquickjs_count_pattern_pages();
+// The host inspects the pages of this buffer after the guest frees it.
+let largeBuffer;
+
+export function allocateLargeBuffer() {
+    largeBuffer = new Uint8Array(MiB);
+    for (let i = 0; i < MiB; i++) largeBuffer[i] = (i * 167 + 13) & 255;
+    return globalThis.__wasm_rquickjs_array_buffer_address(largeBuffer.buffer);
 }
 
-export function patternPages() {
-    return globalThis.__wasm_rquickjs_count_pattern_pages();
+export function releaseLargeBuffer() {
+    largeBuffer = undefined;
+}
+
+export function resizeBeyondAddressSpace() {
+    const buffer = new ArrayBuffer(64 * 1024, { maxByteLength: 0x7fffffff });
+    new Uint8Array(buffer).fill(7);
+    assert.throws(() => buffer.resize(0x7fffffff));
+    assert.equal(buffer.byteLength, 64 * 1024);
+    assert.equal(new Uint8Array(buffer)[64 * 1024 - 1], 7);
+    return true;
 }
