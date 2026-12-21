@@ -3711,6 +3711,103 @@ impl PreparedComponent {
     }
 }
 
+/// Guest linear memories that the host allocates, so that a test can read guest memory from the
+/// host between calls. Each region holds the base address and the size of one memory.
+#[derive(Clone, Default)]
+pub struct HostMemories(Arc<Mutex<Vec<HostMemoryRegion>>>);
+
+/// The base address and the size of one host linear memory; `(0, 0)` after the memory is freed.
+type HostMemoryRegion = Arc<Mutex<(usize, usize)>>;
+
+const HOST_MEMORY_ALIGN: usize = 64 * 1024;
+
+/// A growable linear memory in one host allocation. It moves when it grows past its capacity,
+/// so the engine must allow memories to move.
+struct HostLinearMemory {
+    base: *mut u8,
+    size: usize,
+    capacity: usize,
+    region: HostMemoryRegion,
+}
+
+// SAFETY: The memory owns its allocation, and Wasmtime serializes access to it through the store.
+unsafe impl Send for HostLinearMemory {}
+unsafe impl Sync for HostLinearMemory {}
+
+impl HostLinearMemory {
+    fn new(size: usize, region: HostMemoryRegion) -> Self {
+        let capacity = size.max(HOST_MEMORY_ALIGN);
+        let layout = std::alloc::Layout::from_size_align(capacity, HOST_MEMORY_ALIGN).unwrap();
+        // SAFETY: The layout has a nonzero size.
+        let base = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!base.is_null(), "failed to allocate a host linear memory");
+        *region.lock().unwrap() = (base as usize, size);
+        Self {
+            base,
+            size,
+            capacity,
+            region,
+        }
+    }
+}
+
+impl Drop for HostLinearMemory {
+    fn drop(&mut self) {
+        *self.region.lock().unwrap() = (0, 0);
+        let layout = std::alloc::Layout::from_size_align(self.capacity, HOST_MEMORY_ALIGN).unwrap();
+        // SAFETY: `base` was allocated with this layout.
+        unsafe { std::alloc::dealloc(self.base, layout) };
+    }
+}
+
+unsafe impl wasmtime::LinearMemory for HostLinearMemory {
+    fn byte_size(&self) -> usize {
+        self.size
+    }
+
+    fn byte_capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn grow_to(&mut self, new_size: usize) -> wasmtime::Result<()> {
+        if new_size > self.capacity {
+            let mut grown = HostLinearMemory::new(
+                new_size.max(self.capacity * 2),
+                Arc::new(Mutex::new((0, 0))),
+            );
+            // SAFETY: Both allocations hold at least `self.size` bytes and do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(self.base, grown.base, self.size) };
+            std::mem::swap(&mut self.base, &mut grown.base);
+            std::mem::swap(&mut self.capacity, &mut grown.capacity);
+        }
+        self.size = new_size;
+        *self.region.lock().unwrap() = (self.base as usize, self.size);
+        Ok(())
+    }
+
+    fn as_ptr(&self) -> *mut u8 {
+        self.base
+    }
+}
+
+unsafe impl wasmtime::MemoryCreator for HostMemories {
+    fn new_memory(
+        &self,
+        _ty: wasmtime::MemoryType,
+        minimum: usize,
+        _maximum: Option<usize>,
+        _reserved_size_in_bytes: Option<usize>,
+        guard_size_in_bytes: usize,
+    ) -> Result<Box<dyn wasmtime::LinearMemory>, String> {
+        if guard_size_in_bytes != 0 {
+            return Err("host memories need an engine without guard pages".to_string());
+        }
+        let region = Arc::new(Mutex::new((0, 0)));
+        self.0.lock().unwrap().push(region.clone());
+        Ok(Box::new(HostLinearMemory::new(minimum, region)))
+    }
+}
+
 /// Mock logging level for wasi:logging/logging
 #[derive(Debug, Clone, wasmtime::component::ComponentType, wasmtime::component::Lift)]
 #[component(enum)]
@@ -3783,9 +3880,64 @@ pub struct TestInstance {
     stderr_file: NamedUtf8TempFile,
     temp_dir: Utf8TempDir,
     golem_spans: Option<Arc<Mutex<Vec<GolemSpan>>>>,
+    host_memories: Option<HostMemories>,
 }
 
 impl TestInstance {
+    /// Like [`TestInstance::new`], but the host allocates the guest's linear memories, so that
+    /// [`TestInstance::read_guest_memory`] can read them. The engine compiles the component
+    /// itself, with bounds-checked memories that may move and no copy-on-write memory images.
+    pub async fn new_with_host_memories(wasm_path: &Utf8Path) -> anyhow::Result<Self> {
+        init_tracing();
+        let memories = HostMemories::default();
+        let mut config = test_p3_wasmtime_config()?;
+        config
+            .with_host_memory(Arc::new(memories.clone()))
+            .memory_reservation(0)
+            .memory_guard_size(0)
+            .memory_may_move(true)
+            .memory_init_cow(false);
+        let engine = Engine::new(&config)?;
+        start_test_epoch_thread(&engine);
+        let linker = p3_linker(&engine)?;
+        let component = Component::from_file(&engine, wasm_path)?;
+        let mut instance = Self::from_parts(
+            &engine,
+            &linker,
+            &component,
+            None,
+            false,
+            WasiCtx::builder(),
+        )
+        .await?;
+        instance.host_memories = Some(memories);
+        Ok(instance)
+    }
+
+    /// Copies `len` bytes at `address` out of the largest guest linear memory. The instance must
+    /// come from [`TestInstance::new_with_host_memories`]. The guest does not run during the
+    /// copy, because no call is in progress while the caller holds `&self`.
+    pub fn read_guest_memory(&self, address: usize, len: usize) -> Vec<u8> {
+        let memories = self
+            .host_memories
+            .as_ref()
+            .expect("the instance does not use host memories");
+        let (base, size) = memories
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|region| *region.lock().unwrap())
+            .max_by_key(|(_, size)| *size)
+            .expect("the instance has no linear memory");
+        assert!(
+            address.checked_add(len).is_some_and(|end| end <= size),
+            "guest memory range {address}+{len} is outside the {size}-byte memory"
+        );
+        // SAFETY: The range is inside the live memory, and the guest does not run during the copy.
+        unsafe { std::slice::from_raw_parts((base + address) as *const u8, len) }.to_vec()
+    }
+
     pub async fn new(wasm_path: &Utf8Path) -> anyhow::Result<Self> {
         if test_prepared_component_cache_enabled() {
             let prepared = prepared_component_for_path(wasm_path)?;
@@ -3946,6 +4098,7 @@ impl TestInstance {
             stderr_file,
             temp_dir,
             golem_spans,
+            host_memories: None,
         })
     }
 

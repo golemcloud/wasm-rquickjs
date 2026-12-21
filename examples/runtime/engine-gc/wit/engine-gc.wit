@@ -13,4 +13,9 @@ world engine-gc {
   export failed-imports: func() -> bool;
   export shared-body-errors: func() -> bool;
   export typed-buffers: func() -> bool;
+  export allocate-large-buffer: func() -> u32;
+  export release-large-buffer: func();
+  export resize-beyond-address-space: func(initial: u32) -> bool;
+  export allocate-resizable-buffer: func() -> u32;
+  export resize-resizable-buffer: func(length: u32) -> u32;
 }

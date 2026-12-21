@@ -728,7 +728,8 @@ impl OwnedJsRuntime {
     async fn new_inner(
         #[cfg(feature = "typescript-compiler-profiling")] profile: Option<Rc<ExecutionProfile>>,
     ) -> rquickjs::Result<Self> {
-        let rt = AsyncRuntime::new()?;
+        // Allocate through the global allocator, which zeroes large blocks before it frees them.
+        let rt = AsyncRuntime::new_with_alloc(super::zero_on_free::QuickJsAllocator)?;
         // QuickJS defines zero as unlimited. The component's shared wasm32
         // linear memory remains the outer bound, so do not impose a smaller
         // per-runtime ceiling on execution jobs.

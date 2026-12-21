@@ -11,7 +11,7 @@ pub mod native_module {
 #[cfg(feature = "test-observability")]
 mod observability {
     use rquickjs::class::Trace;
-    use rquickjs::{Class, Ctx, Function, JsLifetime};
+    use rquickjs::{ArrayBuffer, Class, Ctx, Function, JsLifetime};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -55,12 +55,23 @@ mod observability {
         ]
     }
 
+    /// Returns the linear-memory address of the data of `buffer`, so that a host-side test can
+    /// inspect the block after the guest frees it. It reads no memory.
+    fn array_buffer_address(buffer: ArrayBuffer<'_>) -> rquickjs::Result<u32> {
+        let data = buffer.as_raw().ok_or(rquickjs::Error::Unknown)?;
+        Ok(data.as_ptr() as *mut u8 as usize as u32)
+    }
+
     pub(super) fn install(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         ctx.store_userdata(Counter(Rc::new(Cell::new(0)))).unwrap();
         let global = ctx.globals();
         global.set(
             "__wasm_rquickjs_gc_snapshot",
             Function::new(ctx.clone(), snapshot)?,
+        )?;
+        global.set(
+            "__wasm_rquickjs_array_buffer_address",
+            Function::new(ctx.clone(), array_buffer_address)?,
         )?;
         global.set(
             "__wasm_rquickjs_new_gc_probe",
