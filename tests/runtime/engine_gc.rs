@@ -134,14 +134,77 @@ async fn engine_gc_zeroes_freed_large_buffers(
 }
 
 #[test]
+async fn engine_gc_zeroes_blocks_freed_by_resizing(
+    #[tagged_as("engine_gc")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    const MIB: usize = 1024 * 1024;
+    // Away from the allocator metadata at the start of a freed block, and from small blocks that
+    // the allocator may carve from it.
+    const MARGIN: usize = 64 * 1024;
+    let pattern = |i: usize| (i * 167 + 13) as u8;
+
+    let mut instance = TestInstance::new_with_host_memories(compiled.wasm_path()).await?;
+    let Some(Val::U32(mut address)) = invoke(&mut instance, "allocate-resizable-buffer").await?
+    else {
+        anyhow::bail!("expected the buffer address");
+    };
+    let mut length = MIB;
+    for new_length in [3 * MIB, MIB / 2] {
+        let (old_address, old_length) = (address as usize, length);
+        let Some(Val::U32(new_address)) = instance
+            .invoke(
+                None,
+                "resize-resizable-buffer",
+                &[Val::U32(new_length as u32)],
+            )
+            .await?
+        else {
+            anyhow::bail!("expected the resized buffer address");
+        };
+        let new_range = new_address as usize..new_address as usize + new_length;
+
+        // The bytes of the old block that the new block does not cover must be zero.
+        let window = old_address + MARGIN..old_address + old_length - MARGIN;
+        let old_bytes = instance.read_guest_memory(window.start, window.len());
+        let stale = window
+            .zip(old_bytes)
+            .filter(|(at, byte)| !new_range.contains(at) && *byte != 0)
+            .count();
+        assert_eq!(
+            stale, 0,
+            "resizing {old_length} to {new_length} bytes left stale bytes in the old block"
+        );
+
+        let kept = old_length.min(new_length);
+        let new_bytes = instance.read_guest_memory(new_range.start, kept);
+        assert!(
+            new_bytes
+                .iter()
+                .enumerate()
+                .all(|(i, byte)| *byte == pattern(i)),
+            "resizing {old_length} to {new_length} bytes must keep the data"
+        );
+        (address, length) = (new_address, new_length);
+    }
+    Ok(())
+}
+
+#[test]
 async fn engine_gc_resize_beyond_address_space_fails_cleanly(
     #[tagged_as("engine_gc")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {
-    let mut instance = TestInstance::new(compiled.wasm_path()).await?;
-    assert_eq!(
-        invoke(&mut instance, "resize-beyond-address-space").await?,
-        Some(Val::Bool(true))
-    );
+    // A small block reaches only the QuickJS allocator's size check; a large block also reaches
+    // the check of the global allocator's large-block realloc.
+    for initial in [1024, 64 * 1024] {
+        let mut instance = TestInstance::new(compiled.wasm_path()).await?;
+        assert_eq!(
+            instance
+                .invoke(None, "resize-beyond-address-space", &[Val::U32(initial)])
+                .await?,
+            Some(Val::Bool(true)),
+            "initial size {initial}"
+        );
+    }
     Ok(())
 }
 
