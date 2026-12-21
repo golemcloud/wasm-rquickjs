@@ -4,6 +4,7 @@ declare module 'websocket' {
   export function testSendSnapshotAndCloseOrder(): boolean;
   export function testSustainedSend(): boolean;
   export function testReceiveCloseReentrancy(): boolean;
+  export function testPeerReceive(useStream: boolean, fail: boolean, cancel: boolean): boolean;
   export function testPendingConnect(closeEarly: boolean, shouldFail: boolean): boolean;
   export function testStreamPendingConnect(closeEarly: boolean, shouldFail: boolean): boolean;
   export function testPendingIo(send: boolean, shouldFail: boolean, lateReceive: boolean): boolean;

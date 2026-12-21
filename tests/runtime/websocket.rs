@@ -121,6 +121,51 @@ async fn websocket_receive_close_reentrancy(
     .await
 }
 
+#[test]
+async fn websocket_peer_receive(
+    #[tagged_as("websocket")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    let prepared = GolemPreparedComponent::new(compiled.wasm_path())?;
+    for (stream, fail, cancel) in [
+        (true, false, true),
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let mut instance = TestInstance::from_golem_prepared(&prepared).await?;
+        let control = instance.hold_ws_io(WsIoOperation::None, false, WsIoReceive::Peer { fail });
+        let (result, output) = tokio::time::timeout(
+            Duration::from_secs(10),
+            instance.invoke_and_capture_output(
+                None,
+                "test-peer-receive",
+                &[Val::Bool(stream), Val::Bool(fail), Val::Bool(cancel)],
+            ),
+        )
+        .await?;
+        assert_eq!(
+            result?,
+            Some(Val::Bool(true)),
+            "{stream}/{fail}/{cancel}: {output}"
+        );
+        assert_eq!(
+            control.receive_count.load(Ordering::SeqCst),
+            if cancel { 2 } else { 3 }
+        );
+        assert_eq!(control.dropped.load(Ordering::SeqCst), 1);
+        if cancel {
+            assert_eq!(
+                instance.read_ws_sent(),
+                vec![WsSentMessage::Close(Some(1000), Some(String::new()))]
+            );
+        } else {
+            assert!(instance.read_ws_sent().is_empty());
+        }
+    }
+    Ok(())
+}
+
 async fn pending_connect_cases(compiled: &CompiledTest, function: &str) -> anyhow::Result<()> {
     let prepared = GolemPreparedComponent::new(compiled.wasm_path())?;
     for (close_early, fail, fail_close) in [
@@ -153,6 +198,9 @@ async fn pending_connect_cases(compiled: &CompiledTest, function: &str) -> anyho
         );
         let expected = if fail {
             vec![]
+        } else if !close_early && function == "test-stream-pending-connect" {
+            // The peer has already closed before the local close request.
+            vec![WsSentMessage::Text("connected".to_string())]
         } else if !close_early {
             vec![
                 WsSentMessage::Text("connected".to_string()),
