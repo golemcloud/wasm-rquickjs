@@ -163,7 +163,6 @@ class WebSocket {
         this._protocol = '';
         this._connection = null;
         this._sendQueue = [];
-        this._sendQueueIndex = 0;
         this._sendPending = false;
         this._pendingClose = null;
 
@@ -331,8 +330,19 @@ class WebSocket {
     async _drainSendQueue() {
         this._sendPending = true;
         try {
-            while (this._sendQueueIndex < this._sendQueue.length) {
-                let entry = this._sendQueue[this._sendQueueIndex++];
+            let head = 0;
+            while (head < this._sendQueue.length) {
+                let entry = this._sendQueue[head];
+                this._sendQueue[head++] = null;
+                // New sends can keep the queue nonempty indefinitely. Copy at most as many
+                // pending entries as we've consumed since the last compaction.
+                if (head === this._sendQueue.length) {
+                    this._sendQueue.length = 0;
+                    head = 0;
+                } else if (head * 2 >= this._sendQueue.length) {
+                    this._sendQueue = this._sendQueue.slice(head);
+                    head = 0;
+                }
                 if (entry.kind === 'blob') {
                     entry = {
                         kind: 'binary',
@@ -345,13 +355,10 @@ class WebSocket {
                 }
                 await this._sendEntry(entry);
             }
-            this._sendQueue.length = 0;
-            this._sendQueueIndex = 0;
             if (this._pendingClose) await this._finishClose();
         } catch (e) {
             this._bufferedAmount = 0;
             this._sendQueue.length = 0;
-            this._sendQueueIndex = 0;
             this._pendingClose = null;
             const wasClosed = this._readyState === CLOSED;
             this._readyState = CLOSED;

@@ -4,6 +4,7 @@ world websocket {
   export test-binary-send: func() -> bool;
   export test-websocket-stream-send: func() -> bool;
   export test-send-snapshot-and-close-order: func() -> bool;
+  export test-sustained-send: func() -> bool;
   export test-receive-close-reentrancy: func() -> bool;
   export test-pending-connect: func(close-early: bool, should-fail: bool) -> bool;
   export test-stream-pending-connect: func(close-early: bool, should-fail: bool) -> bool;

@@ -91,6 +91,25 @@ async fn websocket_send_snapshot_and_close_order(
 }
 
 #[test]
+async fn websocket_sustained_send(
+    #[tagged_as("websocket")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    let prepared = GolemPreparedComponent::new(compiled.wasm_path())?;
+    let mut instance = TestInstance::from_golem_prepared(&prepared).await?;
+    instance.hold_ws_io(WsIoOperation::Send, false, WsIoReceive::Closed);
+    let (result, output) = tokio::time::timeout(
+        Duration::from_secs(10),
+        instance.invoke_and_capture_output(None, "test-sustained-send", &[]),
+    )
+    .await?;
+    assert_eq!(result?, Some(Val::Bool(true)), "{output}");
+    let mut frames: Vec<_> = (0..=255).map(|i| WsSentMessage::Binary(vec![i])).collect();
+    frames.push(WsSentMessage::Close(None, None));
+    assert_eq!(instance.read_ws_sent(), frames);
+    Ok(())
+}
+
+#[test]
 async fn websocket_receive_close_reentrancy(
     #[tagged_as("websocket")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {

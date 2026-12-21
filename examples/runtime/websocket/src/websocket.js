@@ -51,6 +51,36 @@ export const testSendSnapshotAndCloseOrder = async () => {
     return ws.bufferedAmount === 0;
 };
 
+export const testSustainedSend = async () => {
+    const ws = new WebSocket('ws://localhost:9999/echo');
+    await new Promise(resolve => { ws.onopen = resolve; });
+    const closed = new Promise(resolve => { ws.onclose = resolve; });
+    const native = ws._connection;
+    const windowSize = 8;
+    let next = windowSize;
+    let previous;
+    let retained = false;
+    let peakSlots = 0;
+    ws._connection = {
+        async send_binary(data) {
+            // Keep the queue nonempty without letting outstanding work grow.
+            if (previous && ws._sendQueue.some(entry => entry?.data === previous)) retained = true;
+            peakSlots = Math.max(peakSlots, ws._sendQueue.length);
+            await native.send_binary(data);
+            previous = data;
+            if (next < 256) ws.send(new Uint8Array([next++]));
+            else ws.close();
+        },
+        close: (code, reason) => native.close(code, reason),
+    };
+    for (let i = 0; i < windowSize; i++) ws.send(new Uint8Array([i]));
+    await nextTurn();
+    console.info('websocket-pending-io: release');
+    await closed;
+    if (retained || peakSlots > 2 * windowSize) throw new Error(JSON.stringify({ retained, peakSlots }));
+    return ws.bufferedAmount === 0;
+};
+
 export const testReceiveCloseReentrancy = async () => {
     const ws = new WebSocket('ws://localhost:9999/echo');
     await new Promise((resolve, reject) => {
