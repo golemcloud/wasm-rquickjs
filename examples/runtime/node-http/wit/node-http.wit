@@ -11,6 +11,7 @@ world node-http {
   export http-abort-isolation: func() -> bool;
   export http-response-cancellation: func(port: u16, test-case: u8) -> bool;
   export http-abort-signal-matrix: func(port: u16, scenario: u8, keep-alive: bool) -> string;
+  export http-agent-release: func(port: u16, scenario: string) -> string;
   export http-response-lifecycle: func() -> bool;
   export http-response-repeated-end-callbacks: func() -> bool;
   export http-response-post-close-writes: func() -> bool;

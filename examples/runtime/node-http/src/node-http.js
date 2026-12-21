@@ -120,6 +120,54 @@ export async function httpBufferedRequestFin(testCase) {
     return JSON.stringify({ response, events });
 }
 
+export async function httpAgentRelease(port, scenario) {
+    const throwing = scenario === 'throw';
+    const agent = new http.Agent({ keepAlive: true, [throwing ? 'maxSockets' : scenario]: 1 });
+    const options = { host: '127.0.0.1', port, path: '/todos', agent };
+    const turn = () => new Promise(resolve => setImmediate(resolve));
+    const trace = [];
+    agent.on('free', () => trace.push('free'));
+    try {
+        if (throwing) {
+            await new Promise(resolve => {
+                http.get(options, res => {
+                    res.once('close', resolve);
+                    res.on('data', () => {});
+                    throw new Error('handler failed');
+                }).on('error', err => trace.push(err.message));
+            });
+        } else {
+            const first = await new Promise((resolve, reject) => {
+                http.get(options, resolve).on('error', reject);
+            });
+            const firstSocket = first.socket;
+            // Give the agent a turn to process headers while the body remains unread.
+            await turn();
+            const second = new Promise((resolve, reject) => {
+                const req = http.request({ ...options, method: 'POST', path: '/echo' }, res => {
+                    res.once('close', resolve);
+                    res.resume();
+                });
+                req.on('socket', socket => trace.push(socket === firstSocket ? 'reuse' : 'new'));
+                req.on('error', reject);
+                req.write('body', () => {
+                    if (!first.readableEnded) trace.push('early write');
+                });
+                req.end();
+            });
+            await turn();
+            trace.push(`queued:${Object.values(agent.requests).flat().length}`);
+            first.resume();
+            await second;
+        }
+        await turn();
+        trace.push(`pooled:${Object.values(agent.freeSockets).flat().length}`);
+        return trace.join(',');
+    } finally {
+        agent.destroy();
+    }
+}
+
 // Aborts a request, by its signal or its legacy abort(), at one point of its response's lifecycle
 // and returns the events that follow, in order. The runtime test compares the trace with the one
 // native Node gives for the same scenario against the same server.

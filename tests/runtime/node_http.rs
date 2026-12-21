@@ -251,6 +251,29 @@ async fn node_http_abort_signal_matrix(
 }
 
 #[test]
+async fn node_http_agent_release(
+    #[tagged_as("node_http")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    let (port, _server) = start_test_server().await;
+    let queued = "queued:1,free,reuse,free,pooled:1";
+    for (scenario, expected) in [
+        ("maxSockets", queued),
+        ("maxTotalSockets", queued),
+        ("throw", "handler failed,free,pooled:1"),
+    ] {
+        let (result, _) = invoke_and_capture_output(
+            compiled.wasm_path(),
+            None,
+            "http-agent-release",
+            &[Val::U16(port), Val::String(scenario.into())],
+        )
+        .await;
+        assert_eq!(result?, Some(Val::String(expected.into())), "{scenario}");
+    }
+    Ok(())
+}
+
+#[test]
 async fn node_http_response_cancellation_destroy_request(
     #[tagged_as("node_http")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {

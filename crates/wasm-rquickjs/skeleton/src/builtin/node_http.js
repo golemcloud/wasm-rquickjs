@@ -1539,6 +1539,7 @@ export class ClientRequest extends OutgoingMessage {
         this._bufferedBytes = 0;
         this._needDrain = false;
         this._flushPromise = Promise.resolve();
+        this._sendStarted = false;
         this._nativeStarted = false;
         this._transportRejected = false;
 
@@ -1605,14 +1606,14 @@ export class ClientRequest extends OutgoingMessage {
     // or abort has nothing to cancel, and it closes, freeing its socket, a tick later. Any other
     // request closes with its connection, after the response closed, so until then an abort
     // still fails it.
-    _onResponseEnd() {
+    _onResponseEnd(settle) {
         // The request's timeout no longer applies once its response ended.
         if (this.socket && this.timeoutCb) {
             this.socket.removeListener('timeout', this.timeoutCb);
         }
         if (this.shouldKeepAlive) {
             this.destroyed = true;
-            process.nextTick(() => this._settleResponse());
+            process.nextTick(settle);
         }
     }
 
@@ -1914,11 +1915,9 @@ export class ClientRequest extends OutgoingMessage {
     async _flushLoop() {
         if (this.destroyed || this.aborted || this._transportRejected) return;
 
-        // Don't start the native request until end() has been called.
-        // Starting early would lock headers before _applyDefaultBodyHeaders
-        // has a chance to set Content-Length, and can cause Rust borrow
-        // conflicts when end() later tries to modify headers.
-        if (!this._nativeStarted && !this._writableEnded) {
+        // A write scheduled before end() must wait for both the final body headers
+        // and agent admission. A queued request is writableEnded but cannot send yet.
+        if (!this._sendStarted) {
             return;
         }
 
@@ -2120,6 +2119,8 @@ export class ClientRequest extends OutgoingMessage {
     async _doSend() {
         if (this._transportRejected) return;
 
+        this._sendStarted = true;
+        let responseDone;
         try {
             if (onClientRequestStart.hasSubscribers) {
                 onClientRequestStart.publish({ request: this });
@@ -2206,10 +2207,16 @@ export class ClientRequest extends OutgoingMessage {
                 }
                 this._response = res;
                 res.req = this;
-                // Registered before the application's handlers, as Node's responseOnEnd is: the
-                // request ends with its response, not when the headers arrive.
-                res.once('end', () => this._onResponseEnd());
-                res.once('close', () => process.nextTick(() => this._settleResponse()));
+                // The agent holds its slot until _doSend resolves. Transfer socket cleanup
+                // to the response before calling application code, even if it throws.
+                responseDone = new Promise(resolve => {
+                    const settle = () => {
+                        this._settleResponse();
+                        resolve();
+                    };
+                    res.once('end', () => this._onResponseEnd(settle));
+                    res.once('close', () => process.nextTick(settle));
+                });
                 const responseHandled = this.emit('response', res);
                 // As in Node, whose parser completes a body-less response right after this event.
                 if (this.method === 'HEAD' || res._hasNoBody()) {
@@ -2217,18 +2224,20 @@ export class ClientRequest extends OutgoingMessage {
                 }
 
                 // A destroy or abort in a handler already drains or tears down the response.
-                if (this.aborted || this.destroyed) {
-                    return;
-                }
-
-                if (!responseHandled) {
+                if (!responseHandled && !this.destroyed) {
                     res._dump();
                 }
-                // The response's end or close closes the request and frees its socket.
-                return;
+                return responseDone;
             }
 
         } catch (err) {
+            if (responseDone) {
+                if (!this.destroyed) {
+                    this._response.resume();
+                    this._emitRequestError(err);
+                }
+                return responseDone;
+            }
             if (this.aborted || this.destroyed) {
                 this._cleanupMockSocket();
                 return;
