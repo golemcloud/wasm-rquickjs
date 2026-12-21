@@ -7,6 +7,32 @@ use test_r::{test, test_dep};
 use wasmtime::component::Val;
 
 async fn response_cancellation(compiled: &CompiledTest, test_case: u8) -> anyhow::Result<()> {
+    if test_case == 20 {
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+        let args = [Val::U16(listener.local_addr()?.port()), Val::U8(test_case)];
+        let invocation = invoke_and_capture_output(
+            compiled.wasm_path(),
+            None,
+            "http-response-cancellation",
+            &args,
+        );
+        let (result, output) = tokio::select! {
+            accepted = listener.accept() => {
+                anyhow::bail!("a pre-aborted request connected: {accepted:?}");
+            }
+            completed = tokio::time::timeout(std::time::Duration::from_secs(30), invocation) => {
+                completed?
+            }
+        };
+        assert_eq!(result?, Some(Val::Bool(true)), "case {test_case}: {output}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "a pre-aborted request must not connect after completing"
+        );
+        return Ok(());
+    }
     let (port, _server, mut events) = start_response_body_abort_test_server().await;
     let args = [Val::U16(port), Val::U8(test_case)];
     let invocation = invoke_and_capture_output(
@@ -158,7 +184,97 @@ async fn node_http_response_cancellation_destroy(
 async fn node_http_response_cancellation_abort_request(
     #[tagged_as("node_http")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {
-    response_cancellation(compiled, 1).await
+    for test_case in [1, 18, 19, 20, 21, 22] {
+        response_cancellation(compiled, test_case).await?;
+    }
+    Ok(())
+}
+
+/// The events after a request's signal aborts, or its legacy `abort()` runs, at each point of its
+/// response's lifecycle. The expected traces are those of native Node v24.19.0 against the same
+/// server bytes, with the default agent and with `agent: false`. A keep-alive request ends with
+/// its response, so a later abort does nothing; a request without keep-alive stays open until its
+/// response closed, so an abort until then fails it. wasi:http hides the `Connection` header, so a default-agent request
+/// whose response says `Connection: close` behaves as keep-alive here, unlike in Node.
+#[test]
+async fn node_http_abort_signal_matrix(
+    #[tagged_as("node_http")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    const PENDING: &str = r#"["ABORT@pending","req.error:AbortError","res.aborted","req.close","res.error:aborted","res.close"]"#;
+    let close = [
+        PENDING,
+        r#"["complete=true ended=false","ABORT@buffered","req.error:AbortError","res.end","res.close","req.close"]"#,
+        r#"["res.end","ABORT@end","req.error:AbortError","res.close","req.close"]"#,
+        r#"["res.end","res.close","ABORT@close","req.error:AbortError","req.close"]"#,
+        r#"["res.end","ABORT@prepended-close","res.close","req.error:AbortError","req.close"]"#,
+        r#"["res.end","res.close","req.close","ABORT@after-close"]"#,
+        r#"["ABORT@abort-pending","req.abort","res.aborted","req.close","res.error:aborted","res.close"]"#,
+        r#"["res.end","ABORT@abort-end","req.abort","res.close","req.close"]"#,
+        r#"["res.end","res.close","req.close","ABORT@abort-after-close","req.abort"]"#,
+    ];
+    let keep_alive = [
+        PENDING,
+        r#"["complete=true ended=false","ABORT@buffered","req.error:AbortError","res.end","req.close","res.close"]"#,
+        r#"["res.end","ABORT@end","req.close","res.close"]"#,
+        r#"["res.end","req.close","res.close","ABORT@close"]"#,
+        r#"["res.end","req.close","ABORT@prepended-close","res.close"]"#,
+        r#"["res.end","req.close","res.close","ABORT@after-close"]"#,
+        r#"["ABORT@abort-pending","req.abort","res.aborted","req.close","res.error:aborted","res.close"]"#,
+        r#"["res.end","ABORT@abort-end","req.close","req.abort","res.close"]"#,
+        r#"["res.end","req.close","res.close","ABORT@abort-after-close","req.abort"]"#,
+    ];
+    let (port, _server, _events) = start_response_body_abort_test_server().await;
+    let mut mismatches = Vec::new();
+    for (keep, expected) in [(false, close), (true, keep_alive)] {
+        for (scenario, expected) in expected.into_iter().enumerate() {
+            let args = [Val::U16(port), Val::U8(scenario as u8), Val::Bool(keep)];
+            let (result, output) = invoke_and_capture_output(
+                compiled.wasm_path(),
+                None,
+                "http-abort-signal-matrix",
+                &args,
+            )
+            .await;
+            let trace = match result? {
+                Some(Val::String(trace)) => trace,
+                other => anyhow::bail!("scenario {scenario}: {other:?}: {output}"),
+            };
+            if trace != expected {
+                mismatches.push(format!(
+                    "keep-alive {keep}, scenario {scenario}:\n  node: {expected}\n  wasm: {trace}"
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
+
+#[test]
+async fn node_http_agent_release(
+    #[tagged_as("node_http")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    let (port, _server) = start_test_server().await;
+    let queued = "queued:1,free,reuse,free,pooled:1";
+    for (scenario, expected) in [
+        ("maxSockets", queued),
+        ("maxTotalSockets", queued),
+        ("throw", "handler failed,free,pooled:1"),
+        (
+            "throwOnClose",
+            "queued:1,close failed,new,destroyed:true,pooled:0",
+        ),
+    ] {
+        let (result, _) = invoke_and_capture_output(
+            compiled.wasm_path(),
+            None,
+            "http-agent-release",
+            &[Val::U16(port), Val::String(scenario.into())],
+        )
+        .await;
+        assert_eq!(result?, Some(Val::String(expected.into())), "{scenario}");
+    }
+    Ok(())
 }
 
 #[test]

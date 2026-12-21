@@ -3,10 +3,36 @@ import {
     beginCustomDurableInvocationAsync,
     LiveCustomDurableInvocation,
 } from 'golem:durability/durability@1.6.0';
-import { effect, syncEffect, exchangeCount } from 'test:custom-invocation-context/effects';
+import { effect, syncEffect, observe, exchangeCount } from 'test:custom-invocation-context/effects';
 import { middlewareCapture, middlewareDurable } from 'middleware';
 
 let savedToken;
+
+let weakScope;
+let retainedWeak;
+
+export async function runWeak() {
+    const parent = scopes.capture();
+    const live = await beginCustomDurableInvocationAsync('weak');
+    const child = scopes.run(parent, () => scopes.enterLive(live));
+    weakScope = { live, child };
+    scopes.run(child, () => {
+        retainedWeak = observe('unobserved', false).weak();
+        observe('pending', false).weak().then(() => syncEffect('unexpected'));
+        observe('ready', true).weak().then(value => syncEffect(`completed-${value}`));
+    });
+    await effect('ordinary-work', 10);
+    return 'weak-returned';
+}
+
+export async function closeWeakScope() {
+    const { live, child } = weakScope;
+    scopes.run(child, () => live[Symbol.dispose]());
+    scopes.close(child);
+    retainedWeak = undefined;
+    weakScope = undefined;
+    return 'weak-closed';
+}
 
 // The shape of the SDK's durableAsync: begin in the parent, enter without leaving the child
 // current in the parent, run the body and finish in the child, then drop and close.

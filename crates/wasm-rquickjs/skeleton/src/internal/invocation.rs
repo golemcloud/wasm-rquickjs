@@ -35,13 +35,16 @@
 //! longer runs jobs.
 
 use super::runtime_services::{ComponentWakeHub, RuntimeServices};
+use futures::FutureExt;
 use futures::channel::oneshot;
+use futures::future::{AbortHandle, LocalBoxFuture, Shared};
 use rquickjs::runtime::job_owner;
-use rquickjs::{Ctx, qjs};
+use rquickjs::{Ctx, Exception, qjs};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake};
 use wit_bindgen_p3::rt::async_support::JoinHandle;
@@ -56,6 +59,79 @@ thread_local! {
     static RUNTIME: Cell<*mut qjs::JSRuntime> = const { Cell::new(std::ptr::null_mut()) };
     /// Wakes every driver of the component's runtime.
     static WAKE_HUB: RefCell<Option<Arc<ComponentWakeHub>>> = const { RefCell::new(None) };
+    static CLOSING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static WEAK_READS: RefCell<HashMap<u64, Rc<WeakReads>>> = RefCell::new(HashMap::new());
+}
+
+/// Native readers which observe this invocation without keeping its ordinary work alive.
+#[derive(Default)]
+pub(crate) struct WeakReads {
+    pub(crate) closed: Cell<bool>,
+    tasks: RefCell<Vec<WeakReadTask>>,
+    pub(crate) unobserved: RefCell<Vec<LocalBoxFuture<'static, ()>>>,
+}
+
+struct WeakReadTask {
+    abort: AbortHandle,
+    completion: Shared<LocalBoxFuture<'static, Option<()>>>,
+}
+
+impl WeakReads {
+    pub(crate) fn register(&self, abort: AbortHandle, task: JoinHandle<()>) {
+        assert!(!self.closed.get(), "weak reader registered after closure");
+        self.tasks.borrow_mut().push(WeakReadTask {
+            abort,
+            completion: task.boxed_local().shared(),
+        });
+    }
+}
+
+/// Weak reads belong only to an active asynchronous export in the component runtime.
+pub(crate) fn weak_read_owner(ctx: &Ctx<'_>) -> Option<u64> {
+    let owner = current();
+    (owner != RUNTIME_OWNER
+        && RUNTIME.get() == unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) }
+        && RUNNING.with_borrow(|owners| owners.contains(&owner))
+        && !CLOSING.with_borrow(|owners| owners.contains(&owner)))
+    .then_some(owner)
+}
+
+pub(crate) fn weak_reads(
+    ctx: &Ctx<'_>,
+    provenance: Option<u64>,
+) -> rquickjs::Result<Rc<WeakReads>> {
+    let Some(owner) = weak_read_owner(ctx).filter(|owner| Some(*owner) == provenance) else {
+        return Err(Exception::throw_type(
+            ctx,
+            "a weak future requires its creating asynchronous invocation",
+        ));
+    };
+    Ok(WEAK_READS.with_borrow_mut(|owners| owners.entry(owner).or_default().clone()))
+}
+
+async fn close_weak_reads(owner: u64) {
+    CLOSING.with_borrow_mut(|owners| owners.insert(owner));
+    let state = WEAK_READS.with_borrow(|owners| owners.get(&owner).cloned());
+    if let Some(state) = state {
+        state.closed.set(true);
+        for dispose in state.unobserved.take() {
+            dispose.await;
+        }
+        for task in state.tasks.borrow().iter() {
+            task.abort.abort();
+        }
+        // Keep each handle registered across the await so a cancelled drain can resume cleanup.
+        loop {
+            let task = state
+                .tasks
+                .borrow()
+                .last()
+                .map(|task| task.completion.clone());
+            let Some(task) = task else { break };
+            let _ = task.await;
+            state.tasks.borrow_mut().pop();
+        }
+    }
 }
 
 /// The owner whose work runs now.
@@ -130,8 +206,9 @@ fn begin() -> u64 {
 /// Marks an owner as no longer running jobs.
 pub(crate) fn finish(owner: u64) {
     RUNNING.with_borrow_mut(|running| running.remove(&owner));
+    CLOSING.with_borrow_mut(|owners| owners.remove(&owner));
+    WEAK_READS.with_borrow_mut(|owners| owners.remove(&owner));
     ADOPTIONS.with_borrow_mut(|adoptions| adoptions.remove(&owner));
-    DRAINS_BEFORE_RETURN.with_borrow_mut(|owners| owners.remove(&owner));
 }
 
 /// The owner whose work a future of `owner` runs as. A finished invocation no longer runs jobs,
@@ -237,13 +314,11 @@ pub async fn invocation_draining_before_return<T>(body: impl Future<Output = T>)
 
 async fn run_invocation<T>(drains_before_return: bool, body: impl Future<Output = T>) -> T {
     let owner = begin();
-    if drains_before_return {
-        DRAINS_BEFORE_RETURN.with_borrow_mut(|owners| owners.insert(owner));
-    }
     adopt_runtime_work(owner);
     let mut pending = PendingDrain(Some(owner));
     let result = Owned::new(owner, body).await;
     if drains_before_return && Owned::new(owner, drain_before_return(owner)).await {
+        Owned::new(owner, close_weak_reads(owner)).await;
         pending.0 = None;
         finish(owner);
     }
@@ -260,7 +335,21 @@ impl Drop for PendingDrain {
     fn drop(&mut self) {
         if let Some(owner) = self.0.take() {
             wit_bindgen_p3::rt::async_support::spawn_local(Owned::new(owner, async move {
-                super::p3::drain_invocation().await;
+                loop {
+                    super::p3::drain_invocation().await;
+                    let Some(adoption) = next_adoption(owner) else {
+                        break;
+                    };
+                    super::p3::await_adopted_work(
+                        async {
+                            let _ = adoption.await;
+                        },
+                        false,
+                    )
+                    .await;
+                    pop_adoption(owner);
+                }
+                close_weak_reads(owner).await;
                 finish(owner);
             }));
         }
@@ -276,20 +365,38 @@ async fn drain_before_return(owner: u64) -> bool {
         if !super::p3::drain_invocation_before_return().await {
             return false;
         }
-        let adoptions = ADOPTIONS.with_borrow_mut(|adoptions| adoptions.remove(&owner));
-        let Some(adoptions) = adoptions else {
+        let Some(adoption) = next_adoption(owner) else {
             return true;
         };
-        for adoption in adoptions {
-            let completed = super::p3::await_unless_any_writer_activates(async {
+        let completed = super::p3::await_adopted_work(
+            async {
                 let _ = adoption.await;
-            })
-            .await;
-            if !completed {
-                return false;
-            }
+            },
+            true,
+        )
+        .await;
+        if !completed {
+            return false;
         }
+        pop_adoption(owner);
     }
+}
+
+fn next_adoption(owner: u64) -> Option<Shared<oneshot::Receiver<()>>> {
+    ADOPTIONS.with_borrow(|adoptions| {
+        adoptions
+            .get(&owner)
+            .and_then(|tasks| tasks.front().cloned())
+    })
+}
+
+fn pop_adoption(owner: u64) {
+    ADOPTIONS.with_borrow_mut(|adoptions| {
+        adoptions
+            .get_mut(&owner)
+            .expect("adoption lost")
+            .pop_front();
+    });
 }
 
 /// Runs the body of a synchronous exported call as the runtime's own work. A synchronous call
@@ -304,12 +411,10 @@ pub async fn sync_invocation<T>(body: impl Future<Output = T>) -> T {
 thread_local! {
     /// Whether work of the runtime owner may be waiting for adoption.
     static RUNTIME_WORK_LEFT: Cell<bool> = const { Cell::new(false) };
-    /// The completion of each drain of adopted work, by the invocation that adopted it, until
-    /// that invocation awaits them before it returns.
-    static ADOPTIONS: RefCell<HashMap<u64, Vec<oneshot::Receiver<()>>>> =
+    /// Completions remain registered across interrupted waits until the adopting invocation's
+    /// ordinary work finishes, before or after its return.
+    static ADOPTIONS: RefCell<HashMap<u64, VecDeque<Shared<oneshot::Receiver<()>>>>> =
         RefCell::new(HashMap::new());
-    /// The running invocations that drain their work before they return.
-    static DRAINS_BEFORE_RETURN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
 /// Records that work of the runtime owner waits for adoption, and wakes the running invocations'
@@ -331,10 +436,12 @@ pub(crate) fn adopt_runtime_work(adopter: u64) {
         return;
     }
     let (done, completion) = oneshot::channel();
-    if DRAINS_BEFORE_RETURN.with_borrow(|owners| owners.contains(&adopter)) {
-        ADOPTIONS
-            .with_borrow_mut(|adoptions| adoptions.entry(adopter).or_default().push(completion));
-    }
+    ADOPTIONS.with_borrow_mut(|adoptions| {
+        adoptions
+            .entry(adopter)
+            .or_default()
+            .push_back(completion.shared());
+    });
     wit_bindgen_p3::rt::async_support::spawn_local(Owned::new(RUNTIME_OWNER, async move {
         let mut left = LeftOnDrop(true);
         super::p3::drain_invocation().await;
