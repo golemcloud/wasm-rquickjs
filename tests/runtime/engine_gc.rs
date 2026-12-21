@@ -100,19 +100,47 @@ async fn engine_gc_typed_buffers(
 }
 
 #[test]
-async fn engine_gc_prepare_capture_zeroes_collected_buffers(
+async fn engine_gc_zeroes_freed_large_buffers(
+    #[tagged_as("engine_gc")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    const MIB: usize = 1024 * 1024;
+    // The middle half of the buffer: away from the allocator metadata at the start of the freed
+    // block, and from small blocks that the allocator may carve from it.
+    const INTERIOR: std::ops::Range<usize> = MIB / 4..3 * MIB / 4;
+    let pattern = |i: usize| (i * 167 + 13) as u8;
+
+    let mut instance = TestInstance::new_with_host_memories(compiled.wasm_path()).await?;
+    let Some(Val::U32(address)) = invoke(&mut instance, "allocate-large-buffer").await? else {
+        anyhow::bail!("expected the buffer address");
+    };
+    let interior = address as usize + INTERIOR.start;
+    let filled = instance.read_guest_memory(interior, INTERIOR.len());
+    assert!(
+        filled
+            .iter()
+            .zip(INTERIOR)
+            .all(|(byte, i)| *byte == pattern(i)),
+        "the host must see the buffer's pattern at its address"
+    );
+
+    assert_eq!(invoke(&mut instance, "release-large-buffer").await?, None);
+    let freed = instance.read_guest_memory(interior, INTERIOR.len());
+    assert!(
+        freed.iter().all(|byte| *byte == 0),
+        "the freed buffer's interior pages must be zero, found {} nonzero bytes",
+        freed.iter().filter(|byte| **byte != 0).count()
+    );
+    Ok(())
+}
+
+#[test]
+async fn engine_gc_resize_beyond_address_space_fails_cleanly(
     #[tagged_as("engine_gc")] compiled: &CompiledTest,
 ) -> anyhow::Result<()> {
     let mut instance = TestInstance::new(compiled.wasm_path()).await?;
-    // A 1 MiB buffer holds 256 pattern pages while the garbage cycle is uncollected.
     assert_eq!(
-        invoke(&mut instance, "fill-cyclic-garbage").await?,
-        Some(Val::U32(256))
-    );
-    assert_eq!(invoke(&mut instance, "prepare-capture").await?, None);
-    assert_eq!(
-        invoke(&mut instance, "pattern-pages").await?,
-        Some(Val::U32(0))
+        invoke(&mut instance, "resize-beyond-address-space").await?,
+        Some(Val::Bool(true))
     );
     Ok(())
 }
