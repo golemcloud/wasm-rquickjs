@@ -67,6 +67,7 @@ pub struct WsConnectControl {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WsIoOperation {
+    None,
     Send,
     Close,
 }
@@ -76,6 +77,7 @@ pub enum WsIoReceive {
     Closed,
     Text,
     Binary,
+    Peer { fail: bool },
 }
 
 pub struct WsIoControl {
@@ -84,6 +86,7 @@ pub struct WsIoControl {
     pub dropped: AtomicUsize,
     /// The held receive returned.
     pub received: AtomicBool,
+    pub receive_count: AtomicUsize,
     pub operation: WsIoOperation,
     pub fail: bool,
     receive: WsIoReceive,
@@ -234,20 +237,24 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnectionWithStore<Host
     > {
         let control = store.with(|mut access| access.get().ws_io.clone());
         if let Some(control) = control {
-            control.peer_closed.notified().await;
+            use ws_mock_p3::golem::websocket::client::{Error, Message};
+            let index = control.receive_count.fetch_add(1, Ordering::SeqCst);
+            if !matches!(control.receive, WsIoReceive::Peer { .. }) {
+                control.peer_closed.notified().await;
+            }
             control.received.store(true, Ordering::SeqCst);
             return Ok(match control.receive {
-                WsIoReceive::Closed => Err(ws_mock_p3::golem::websocket::client::Error::Closed(
-                    control.peer_close.lock().unwrap().clone(),
-                )),
-                WsIoReceive::Text => Ok(ws_mock_p3::golem::websocket::client::Message::Text(
-                    "late message".to_string(),
-                )),
-                WsIoReceive::Binary => {
-                    Ok(ws_mock_p3::golem::websocket::client::Message::Binary(vec![
-                        8, 1,
-                    ]))
+                WsIoReceive::Peer { fail } => match index {
+                    0 => Ok(Message::Text("first".to_string())),
+                    1 => Ok(Message::Binary(vec![8, 1])),
+                    _ if fail => Err(Error::ReceiveFailure("peer failed".to_string())),
+                    _ => Err(Error::Closed(None)),
+                },
+                WsIoReceive::Closed => {
+                    Err(Error::Closed(control.peer_close.lock().unwrap().clone()))
                 }
+                WsIoReceive::Text => Ok(Message::Text("late message".to_string())),
+                WsIoReceive::Binary => Ok(Message::Binary(vec![8, 1])),
             });
         } else {
             // Keep receive pending for one turn to exercise receive/close ownership.
@@ -4092,6 +4099,7 @@ impl TestInstance {
             finished: AtomicBool::new(false),
             dropped: AtomicUsize::new(0),
             received: AtomicBool::new(false),
+            receive_count: AtomicUsize::new(0),
             release: tokio::sync::Notify::new(),
             peer_closed: tokio::sync::Notify::new(),
             peer_close: Mutex::new(None),

@@ -229,6 +229,7 @@ class WebSocket {
                     // Always deliver as ArrayBuffer; Blob is not available in QuickJS.
                     this._dispatch('message', new MessageEvent('message', data, this._url));
                 } else if (type === 'closed') {
+                    this._connection = null;
                     this._receiveLoopRunning = false;
                     if (this._readyState !== CLOSED) {
                         this._readyState = CLOSED;
@@ -238,6 +239,7 @@ class WebSocket {
                     }
                     return;
                 } else if (type === 'error') {
+                    this._connection = null;
                     this._receiveLoopRunning = false;
                     if (this._readyState !== CLOSED) {
                         this._readyState = CLOSED;
@@ -247,6 +249,7 @@ class WebSocket {
                     return;
                 }
             } catch (e) {
+                this._connection = null;
                 this._receiveLoopRunning = false;
                 if (this._readyState !== CLOSED) {
                     this._readyState = CLOSED;
@@ -515,7 +518,6 @@ class WebSocketStream {
         this._connection = null;
         this._readableController = null;
         this._writable = null;
-        this._writableStarted = false;
         this._pendingClose = null;
         this._closing = null;
         // The first close request of any kind decides the close code and reason.
@@ -551,7 +553,9 @@ class WebSocketStream {
             const readable = new ReadableStream({
                 start(controller) {
                     self._readableController = controller;
-                    self._pumpReadable(rejectClosed);
+                },
+                pull() {
+                    return self._receiveOne();
                 },
                 cancel() {
                     self._readableController = null;
@@ -641,35 +645,24 @@ class WebSocketStream {
         connection?.close(undefined, undefined).catch(() => {});
     }
 
-    async _pumpReadable(rejectClosed) {
-        while (this._connection) {
-            try {
-                const result = await this._connection.receive();
-                const [type, data] = result;
-
-                if (type === 'text') {
-                    this._readableController?.enqueue(data);
-                } else if (type === 'binary') {
-                    this._readableController?.enqueue(data);
-                } else if (type === 'closed') {
-                    const code = (data && data.code) || 1000;
-                    const reason = (data && data.reason) || '';
-                    this._finishClose(code, reason);
-                    return;
-                } else if (type === 'error') {
-                    const err = new Error(data || 'Unknown error');
-                    this._readableController?.error(err);
-                    this._readableController = null;
-                    rejectClosed(err);
-                    return;
-                }
-            } catch (e) {
-                const err = new Error(e.message || String(e));
-                this._readableController?.error(err);
-                this._readableController = null;
-                rejectClosed(err);
-                return;
+    // ReadableStream serializes pulls and prefetches one message. A peer close behind
+    // a buffered message is observed when the reader makes room for the next pull.
+    async _receiveOne() {
+        if (!this._connection) return this._closing;
+        try {
+            const [type, data] = await this._connection.receive();
+            if (type === 'text' || type === 'binary') {
+                this._readableController?.enqueue(data);
+            } else if (type === 'closed') {
+                this._connection = null;
+                this._finishClose(data?.code || 1000, data?.reason || '');
+            } else {
+                throw new Error(data || 'Unknown error');
             }
+        } catch (err) {
+            // The peer already ended the session. Drop the handle without sending a close.
+            this._connection = null;
+            this._fail(err);
         }
     }
 
@@ -689,7 +682,7 @@ class WebSocketStream {
                 this._finishClose(code, reason);
             })();
             return this._closing;
-        } else if (!this._pendingClose) {
+        } else if (!this._writable && !this._pendingClose) {
             this._pendingClose = { code, reason };
         }
     }
