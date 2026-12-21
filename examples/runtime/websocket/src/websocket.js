@@ -170,7 +170,7 @@ export const testStreamPendingConnect = async (closeEarly, shouldFail) => {
     }
     const writer = openResult.value.writable.getWriter();
     await writer.write('connected');
-    // The mock peer closes its receive side; then release the local connection.
+    // The peer close releases the connection. A later local close must send no frame.
     const closeResult = await closed;
     stream.close({ closeCode: 3001, reason: 'connected' });
     if (!closeResult.value) throw new Error(JSON.stringify(closeResult));
@@ -179,6 +179,41 @@ export const testStreamPendingConnect = async (closeEarly, shouldFail) => {
 
 const settle = async () => {
     for (let i = 0; i < 5; i++) await nextTurn();
+};
+
+export const testPeerReceive = async (stream, fail, cancel) => {
+    // Keep the public object alive through the host's resource drop assertion.
+    const socket = globalThis.keptSocket = stream
+        ? new WebSocketStream('ws://localhost:9999/echo')
+        : new WebSocket('ws://localhost:9999/echo');
+    if (!stream) {
+        const events = [];
+        socket.onmessage = () => events.push('message');
+        socket.onerror = () => events.push('error');
+        const close = await new Promise(resolve => { socket.onclose = resolve; });
+        return close.code === (fail ? 1006 : 1000)
+            && events.join() === (fail ? 'message,message,error' : 'message,message');
+    }
+    const closed = socket.closed.catch(error => error);
+    const { readable, writable } = await socket.opened;
+    const reader = readable.getReader();
+    if ((await reader.read()).value !== 'first') throw new Error('missing text');
+    // Leave the binary message queued. The peer terminal must wait for more demand.
+    await settle();
+    if (cancel) {
+        await reader.cancel();
+        return (await closed).closeCode === 1000;
+    }
+    const bytes = new Uint8Array((await reader.read()).value);
+    if (bytes.join() !== '8,1') throw new Error('missing binary');
+    const end = await reader.read().catch(error => error);
+    const terminal = await closed;
+    if (fail) {
+        if (end !== terminal || !terminal.message?.includes('peer failed')) return false;
+    } else if (!end.done || terminal.closeCode !== 1000) {
+        return false;
+    }
+    return writable.getWriter().write('late').then(() => false, () => true);
 };
 
 // Waits on a real timer, so the host can complete the held receive, until the classic receive
