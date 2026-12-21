@@ -410,6 +410,15 @@ hostcall, not Wasm instruction fuel or the total snapshot size. Raising it allow
 copies and increases potential host memory use; insufficient fuel can still trigger Wizer's
 existing snapshot-extraction panic.
 
+**Capturing the memory of an idle component:** generated components export
+`prepare-capture: func()`. A host that captures the linear memory of an idle instance can call
+it first. It runs one QuickJS garbage collection and returns. It runs no JavaScript: it drains
+no promise jobs, and `FinalizationRegistry` callbacks that the collection queues run at the next
+export. It does nothing before the first export has initialized the runtime, or while another
+task holds the runtime. The component's global allocator, which QuickJS also uses, zeroes every
+freed block of 64 KiB or more, so the pages of large freed buffers hold zeros instead of stale
+data.
+
 ## Mappings
 
 ### Exports
