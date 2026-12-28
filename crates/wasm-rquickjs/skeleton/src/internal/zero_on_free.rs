@@ -41,15 +41,23 @@ unsafe impl GlobalAlloc for ZeroLargeFrees {
         if layout.size() < ZERO_ON_FREE_MIN_SIZE {
             return unsafe { System.realloc(ptr, layout, new_size) };
         }
-        // The system realloc frees a block that it moves or shrinks without zeroing the freed
-        // bytes, so a large block always moves through `dealloc`.
+        if new_size <= layout.size() {
+            // A shrink keeps the block in place and zeroes the released tail. The tail stays part
+            // of the block until `dealloc` frees the whole block. The system realloc would free
+            // the tail without zeroing it, and a move would need a second block, so a shrink near
+            // the memory limit could fail.
+            unsafe { ptr.add(new_size).write_bytes(0, layout.size() - new_size) };
+            return ptr;
+        }
+        // The system realloc frees a block that it moves without zeroing the freed bytes, so a
+        // large block grows through `dealloc`.
         let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
             return std::ptr::null_mut();
         };
         let new_ptr = unsafe { self.alloc(new_layout) };
         if !new_ptr.is_null() {
             unsafe {
-                std::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
+                std::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size());
                 self.dealloc(ptr, layout);
             }
         }
