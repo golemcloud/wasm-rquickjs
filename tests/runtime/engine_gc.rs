@@ -162,6 +162,12 @@ async fn engine_gc_zeroes_blocks_freed_by_resizing(
             anyhow::bail!("expected the resized buffer address");
         };
         let new_range = new_address as usize..new_address as usize + new_length;
+        if new_length < old_length {
+            assert_eq!(
+                new_address as usize, old_address,
+                "shrinking {old_length} to {new_length} bytes keeps the block in place, so it needs no second block"
+            );
+        }
 
         // The bytes of the old block that the new block does not cover must be zero.
         let window = old_address + MARGIN..old_address + old_length - MARGIN;
