@@ -280,6 +280,22 @@ export const testStreamPendingIo = async (send, shouldFail, closeKind) => {
     );
     const { readable, writable } = await stream.opened;
     const writer = writable.getWriter();
+    if (closeKind.startsWith('cancel-error-')) {
+        // The host fails the pending receive as soon as cancel starts the native close.
+        let cancelDone = false;
+        const cancel = readable.cancel().finally(() => { cancelDone = true; });
+        const terminal = await closed;
+        if (!terminal.error?.includes('peer failed')) throw new Error(JSON.stringify(terminal));
+        let writerDone = false;
+        const operation = closeKind === 'cancel-error-close' ? writer.close() : writer.abort('stop');
+        const completion = operation.finally(() => { writerDone = true; });
+        await nextTurn();
+        const early = cancelDone || writerDone;
+        console.info('websocket-pending-io: release');
+        await Promise.all([cancel, completion]);
+        if (early) throw new Error(`${closeKind} settled before native close`);
+        return true;
+    }
     let pending;
     let lateWrite;
     if (send && closeKind === 'public-close') {

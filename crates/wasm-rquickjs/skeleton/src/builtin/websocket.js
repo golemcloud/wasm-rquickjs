@@ -669,8 +669,9 @@ class WebSocketStream {
     async _closeConnection(code, reason) {
         if (!this._closeRequest) this._closeRequest = { code, reason };
         ({ code, reason } = this._closeRequest);
-        if (this._failed) return;
+        // A receive failure can reject `closed` while cancellation still owns a native close.
         if (this._closing) return this._closing;
+        if (this._failed) return;
         if (this._connection) {
             const connection = this._connection;
             this._connection = null;

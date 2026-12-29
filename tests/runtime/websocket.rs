@@ -251,6 +251,8 @@ async fn websocket_pending_io(
             (false, "public-abort"),
             (false, "public-cancel"),
             (false, "cancel-close"),
+            (false, "cancel-error-close"),
+            (false, "cancel-error-abort"),
             (false, "cancel-text"),
             (false, "cancel-binary"),
         ] {
@@ -273,6 +275,7 @@ async fn websocket_pending_io(
                     match close_kind {
                         "cancel-text" | "late-text" => WsIoReceive::Text,
                         "cancel-binary" | "late-binary" => WsIoReceive::Binary,
+                        "cancel-error-close" | "cancel-error-abort" => WsIoReceive::FailDuringClose,
                         // After a failed send, the receive stays held until a native close
                         // releases the connection.
                         _ => WsIoReceive::Closed,

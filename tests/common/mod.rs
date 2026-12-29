@@ -77,6 +77,7 @@ pub enum WsIoReceive {
     Closed,
     Text,
     Binary,
+    FailDuringClose,
     Peer { fail: bool },
 }
 
@@ -98,6 +99,11 @@ pub struct WsIoControl {
 impl WsIoControl {
     async fn wait(&self, operation: WsIoOperation) -> bool {
         if self.operation == operation && !self.started.swap(true, Ordering::SeqCst) {
+            if matches!(self.receive, WsIoReceive::FailDuringClose)
+                && operation == WsIoOperation::Close
+            {
+                self.peer_closed.notify_one();
+            }
             self.release.notified().await;
             self.finished.store(true, Ordering::SeqCst);
             return self.fail;
@@ -255,6 +261,9 @@ impl ws_mock_p3::golem::websocket::client::HostWebsocketConnectionWithStore<Host
                 }
                 WsIoReceive::Text => Ok(Message::Text("late message".to_string())),
                 WsIoReceive::Binary => Ok(Message::Binary(vec![8, 1])),
+                WsIoReceive::FailDuringClose => {
+                    Err(Error::ReceiveFailure("peer failed".to_string()))
+                }
             });
         } else {
             // Keep receive pending for one turn to exercise receive/close ownership.
