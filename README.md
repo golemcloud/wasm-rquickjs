@@ -1056,6 +1056,23 @@ and filesystem access.
 </details>
 
 <details>
+<summary><strong><code>wasm-rquickjs:task-context</code></strong></summary>
+
+Framework schedulers use `capture()` to retain the current component-model task, `isCurrent(token)`
+to test whether that task is running, and `enqueue(token, callback)` to queue a callback on it.
+The handle is opaque: callers cannot supply a task or invocation ID. Enqueueing never runs the
+callback synchronously. This API selects the task; frameworks still restore their own logical
+durability and cancellation scopes inside the callback.
+
+Call `close(token)` when the framework can no longer submit work. Closing is idempotent, keeps
+already queued callbacks, and rejects later submissions. Garbage collection also releases an
+unreachable handle. A retained task can be idle while the handle waits for guest-only work.
+Hosts must keep driving post-return tasks, as with the `post-return-drain` feature. Worlds with
+async imports receive `wasm-rquickjs-task-context.d.ts` from `generate-dts`.
+
+</details>
+
+<details>
 <summary><strong><code>wasm-rquickjs:custom-invocation-context</code></strong></summary>
 
 Opening a scope needs a world that imports `golem:durability/durability@1.6.0` with

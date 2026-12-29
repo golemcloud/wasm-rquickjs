@@ -19,8 +19,8 @@ pub(crate) mod child_process;
 pub(crate) mod child_timers;
 mod cluster;
 mod console;
-mod custom_invocation_context;
 mod constants;
+mod custom_invocation_context;
 mod dgram;
 mod diagnostics_channel;
 mod dns;
@@ -32,6 +32,7 @@ mod formdata_node;
 mod fs;
 mod gc;
 mod import_abort;
+mod task_context;
 #[cfg(feature = "test-observability")]
 pub(crate) use gc::install_observability as install_gc_observability;
 mod http;
@@ -302,6 +303,8 @@ pub fn add_module_resolvers(
         .with_module("wasm-rquickjs:custom-invocation-context")
         .with_module("__wasm_rquickjs_builtin/import_abort_native")
         .with_module("wasm-rquickjs:import-abort")
+        .with_module("__wasm_rquickjs_builtin/task_context_native")
+        .with_module("wasm-rquickjs:task-context")
         .with_module("wasm-rquickjs:execution")
         .with_module("__wasm_rquickjs_builtin/typescript_native");
 
@@ -403,18 +406,23 @@ pub fn module_loader() -> (
         "__wasm_rquickjs_builtin/child_process_native",
         child_process::js_native_module,
     );
-    let native_loader = native_loader.with_module(
-        "__wasm_rquickjs_builtin/execution_native",
-        execution::js_native_module,
-    )
-    .with_module(
-        "__wasm_rquickjs_builtin/custom_invocation_context_native",
-        custom_invocation_context::js_native_module,
-    )
-    .with_module(
-        "__wasm_rquickjs_builtin/import_abort_native",
-        import_abort::js_native_module,
-    );
+    let native_loader = native_loader
+        .with_module(
+            "__wasm_rquickjs_builtin/execution_native",
+            execution::js_native_module,
+        )
+        .with_module(
+            "__wasm_rquickjs_builtin/custom_invocation_context_native",
+            custom_invocation_context::js_native_module,
+        )
+        .with_module(
+            "__wasm_rquickjs_builtin/import_abort_native",
+            import_abort::js_native_module,
+        )
+        .with_module(
+            "__wasm_rquickjs_builtin/task_context_native",
+            task_context::js_native_module,
+        );
     let native_loader = native_loader.with_module(
         "__wasm_rquickjs_builtin/typescript_native",
         typescript::js_native_module,
@@ -623,14 +631,14 @@ pub fn module_loader() -> (
         .with_module("zlib", zlib::REEXPORT_JS)
         .with_syncable_module("node:sqlite", sqlite::SQLITE_JS);
 
-    let builtin_loader =
-        builtin_loader
+    let builtin_loader = builtin_loader
         .with_module("wasm-rquickjs:execution", execution::EXECUTION_JS)
         .with_module(
             "wasm-rquickjs:custom-invocation-context",
             custom_invocation_context::CUSTOM_INVOCATION_CONTEXT_JS,
         )
-        .with_module("wasm-rquickjs:import-abort", import_abort::IMPORT_ABORT_JS);
+        .with_module("wasm-rquickjs:import-abort", import_abort::IMPORT_ABORT_JS)
+        .with_module("wasm-rquickjs:task-context", task_context::TASK_CONTEXT_JS);
 
     #[cfg(feature = "golem")]
     let builtin_loader = builtin_loader.with_module(

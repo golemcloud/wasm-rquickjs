@@ -895,6 +895,23 @@ pub(crate) async fn drain_invocation() {
     }
 }
 
+/// Retains a dormant task for reachable promise reactions and framework scheduling handles.
+/// These do not count as ordinary event-loop work, so this wait runs only after the result.
+/// Collection releases unreachable cycles before deciding whether to keep the task.
+pub(crate) async fn drain_retained_work(owner: u64) {
+    let js_state = ensure_initialized().await;
+    let _drive_guard = spawn_drive_guard(&js_state.rt, &js_state.ctx).await;
+    loop {
+        let previous = super::invocation::work_change();
+        drain_invocation().await;
+        js_state.rt.run_gc().await;
+        if !super::invocation::has_retained_work(owner) {
+            return;
+        }
+        super::invocation::await_work_change(previous).await;
+    }
+}
+
 /// Drains the work of the current invocation before its async exported call returns, like
 /// [`drain_invocation`], but returns `false` instead of waiting while any invocation has an active
 /// JavaScript producer: it may feed a component future/stream that the host consumes only after

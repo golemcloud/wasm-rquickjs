@@ -221,6 +221,7 @@ struct Instance {
     sync_timer: Func,
     /// The synchronous `sync-hand-over` export, called untyped like `sync_timer`.
     sync_hand_over: Func,
+    resume_framework: Func,
     attribution: Attribution,
     stderr: MemoryOutputPipe,
 }
@@ -262,11 +263,15 @@ async fn instantiate(component_path: &Utf8Path) -> Result<Instance> {
     let sync_hand_over = instance
         .get_func(&mut store, "sync-hand-over")
         .expect("sync-hand-over is exported");
+    let resume_framework = instance
+        .get_func(&mut store, "resume-framework")
+        .expect("resume-framework is exported");
     Ok(Instance {
         store,
         bindings,
         sync_timer,
         sync_hand_over,
+        resume_framework,
         attribution,
         stderr,
     })
@@ -454,6 +459,90 @@ fn assert_attributed(events: &[Event], call: &str, labels: &[impl AsRef<str>]) {
             "{label} must be recorded once, by {call}'s task: {events:#?}"
         );
     }
+}
+
+#[test]
+fn a_parked_reaction_retains_its_task_after_the_result() {
+    parked_reaction("post-return-drain");
+}
+
+#[test]
+fn a_parked_reaction_does_not_block_a_draining_export_result() {
+    parked_reaction("");
+}
+
+fn parked_reaction(features: &str) {
+    let (_temp, wasm) = component_with_features(features);
+    let events = block_on_with_timeout(async {
+        let Instance {
+            mut store,
+            bindings,
+            attribution,
+            resume_framework,
+            ..
+        } = instantiate(&wasm).await?;
+        store
+            .run_concurrent(async |accessor| -> Result<()> {
+                attribution.arm("a");
+                assert_eq!(bindings.call_park(accessor, "a".into()).await?, "a");
+                attribution.result("a");
+                attribution.arm("discarded");
+                assert_eq!(
+                    bindings
+                        .call_discard_reaction(accessor, "discarded".into())
+                        .await?,
+                    "discarded"
+                );
+                wait_for_finish(&attribution, &["discarded"]).await;
+                assert!(!attribution.finished("a"), "{:#?}", attribution.events());
+                attribution.arm("framework");
+                resume_framework
+                    .call_concurrent(accessor, &[], &mut [])
+                    .await?;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !attribution
+                    .events()
+                    .iter()
+                    .any(|e| e.what == "record:a:framework-done")
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "framework callback did not resume: {:#?}",
+                        attribution.events()
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(
+                    !attribution.finished("a"),
+                    "the promise reaction still retains a"
+                );
+                attribution.arm("b");
+                assert_eq!(
+                    bindings.call_send_signal(accessor, "b".into(), 0).await?,
+                    "b"
+                );
+                wait_for_finish(&attribution, &["a", "b"]).await;
+                Ok(())
+            })
+            .await??;
+        Ok(attribution.events())
+    });
+    assert_attributed(
+        &events,
+        "a",
+        &[
+            "continued-from-b",
+            "late-effect",
+            "continued-job",
+            "framework-current",
+            "framework-effect",
+            "framework-done",
+        ],
+    );
+    assert_attributed(&events, "b", &["effect", "send", "sent"]);
+    assert!(at(&events, "result:a") < at(&events, "record:a:continued-from-b"));
+    assert!(at(&events, "record:a:continued-job") < at(&events, "finish:a"));
+    assert!(at(&events, "record:a:framework-done") < at(&events, "finish:a"));
 }
 
 #[test]

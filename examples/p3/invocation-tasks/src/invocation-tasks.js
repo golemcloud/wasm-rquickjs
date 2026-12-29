@@ -1,6 +1,8 @@
 import { note, effect, handOver } from 'test:invocation-tasks/effects';
+import * as TaskContext from 'wasm-rquickjs:task-context';
 
 let resolveSignal;
+let resumeTask;
 const signal = new Promise((resolve) => {
     resolveSignal = resolve;
 });
@@ -28,6 +30,42 @@ export async function waitForSignal(name) {
     await Promise.resolve();
     note(`${name}:continued-job`);
     return `${name}:${sender}`;
+}
+
+export async function park(name) {
+    const task = TaskContext.capture();
+    if (!TaskContext.isCurrent(task)) throw new Error('capture lost the current task');
+    resumeTask = () => TaskContext.enqueue(task, async () => {
+        if (!TaskContext.isCurrent(task)) throw new Error('callback ran on the wrong task');
+        note(`${name}:framework-current`);
+        await effect(`${name}:framework-effect`, 0);
+        TaskContext.close(task);
+        TaskContext.close(task);
+        try {
+            TaskContext.enqueue(task, () => { throw new Error('closed task callback ran'); });
+            throw new Error('closed task accepted work');
+        } catch (error) {
+            if (error.message !== 'task context is closed') throw error;
+        }
+        note(`${name}:framework-done`);
+    });
+    void signal.then(async sender => {
+        note(`${name}:continued-from-${sender}`);
+        await effect(`${name}:late-effect`, 0);
+        note(`${name}:continued-job`);
+    });
+    return name;
+}
+
+export async function discardReaction(name) {
+    TaskContext.capture();
+    const abandoned = new Promise(() => {});
+    void abandoned.then(() => abandoned);
+    return name;
+}
+
+export function resumeFramework() {
+    resumeTask?.();
 }
 
 export async function sendSignal(name, delayMs) {

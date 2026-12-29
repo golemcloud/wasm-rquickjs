@@ -30,9 +30,9 @@
 //! returns, so a running async exported call, or else the next one, adopts that work and drains
 //! it on its own task. Work that a future of a finished invocation starts is adopted the same way.
 //!
-//! When an invocation has finished, a reaction that it registered and that another invocation
-//! triggers later runs for the triggering invocation, because the finished invocation's task no
-//! longer runs jobs.
+//! Registered promise reactions retain their invocation's task after ordinary work becomes idle.
+//! A sibling that resolves the promise wakes that task instead of adopting its continuation.
+//! Unreachable reactions release their owner during garbage collection.
 
 use super::runtime_services::{ComponentWakeHub, RuntimeServices};
 use futures::FutureExt;
@@ -61,6 +61,68 @@ thread_local! {
     static WAKE_HUB: RefCell<Option<Arc<ComponentWakeHub>>> = const { RefCell::new(None) };
     static CLOSING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static WEAK_READS: RefCell<HashMap<u64, Rc<WeakReads>>> = RefCell::new(HashMap::new());
+    static RETAINED_WORK: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
+    static WORK_CHANGE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// QuickJS calls this during settlement and GC. Only update bookkeeping and wake drivers here.
+unsafe extern "C" fn reaction_lifetime(
+    _rt: *mut qjs::JSRuntime,
+    owner: u64,
+    retained: bool,
+    _opaque: *mut std::ffi::c_void,
+) {
+    retain_owner(owner, retained);
+}
+
+/// Retains a dormant task for a reaction or a framework scheduling handle.
+pub(crate) fn retain_owner(owner: u64, retained: bool) {
+    if owner == RUNTIME_OWNER {
+        return;
+    }
+    RETAINED_WORK.with_borrow_mut(|owners| {
+        if retained {
+            *owners.entry(owner).or_default() += 1;
+        } else if let Some(count) = owners.get_mut(&owner) {
+            *count -= 1;
+            if *count == 0 {
+                owners.remove(&owner);
+            }
+        }
+    });
+    WORK_CHANGE.set(WORK_CHANGE.get().wrapping_add(1));
+    wake_drivers();
+}
+
+pub(crate) fn wake_drivers() {
+    WAKE_HUB.with_borrow(|hub| {
+        if let Some(hub) = hub {
+            hub.wake_by_ref();
+        }
+    });
+}
+
+pub(crate) fn has_retained_work(owner: u64) -> bool {
+    RETAINED_WORK.with_borrow(|owners| owners.contains_key(&owner))
+}
+
+pub(crate) fn work_change() -> u64 {
+    WORK_CHANGE.get()
+}
+
+pub(crate) async fn await_work_change(previous: u64) {
+    let hub = WAKE_HUB.with_borrow(|hub| hub.as_ref().expect("runtime not initialized").clone());
+    super::runtime_services::with_component_wake(
+        futures::future::poll_fn(|_| {
+            if work_change() != previous {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+        hub,
+    )
+    .await;
 }
 
 /// Native readers which observe this invocation without keeping its ordinary work alive.
@@ -168,6 +230,7 @@ pub(crate) fn register_component_runtime(ctx: &Ctx<'_>) {
         .clone();
     WAKE_HUB.set(Some(hub));
     unsafe {
+        qjs::JS_SetPromiseReactionHook(rt, Some(reaction_lifetime), std::ptr::null_mut());
         job_owner::set_redirect(rt, Some(redirect));
         job_owner::set(rt, current());
     }
@@ -319,8 +382,10 @@ async fn run_invocation<T>(drains_before_return: bool, body: impl Future<Output 
     let result = Owned::new(owner, body).await;
     if drains_before_return && Owned::new(owner, drain_before_return(owner)).await {
         Owned::new(owner, close_weak_reads(owner)).await;
-        pending.0 = None;
-        finish(owner);
+        if !has_retained_work(owner) {
+            pending.0 = None;
+            finish(owner);
+        }
     }
     drop(pending);
     result
@@ -350,6 +415,7 @@ impl Drop for PendingDrain {
                     pop_adoption(owner);
                 }
                 close_weak_reads(owner).await;
+                super::p3::drain_retained_work(owner).await;
                 finish(owner);
             }));
         }
