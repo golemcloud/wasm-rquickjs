@@ -75,7 +75,7 @@ pub mod native_module {
             qjs::JS_EnqueueJob(ctx.as_raw().as_ptr(), Some(run_callback), 1, &mut argument)
         };
         unsafe { job_owner::set(rt, previous) };
-        invocation::wake_drivers();
+        invocation::wake_owner(owner);
         if status < 0 {
             Err(rquickjs::Error::Exception)
         } else {

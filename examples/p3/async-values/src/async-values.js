@@ -187,6 +187,7 @@ export function inspectFuture(mode, f) {
   }
   if (mode === 1) return f;
   if (mode === 3) {
+    retainedUnobservedFuture = f;
     f.weak().weak().then(() => observer.cleanupComplete(), () => observer.cleanupComplete());
     return 42;
   }

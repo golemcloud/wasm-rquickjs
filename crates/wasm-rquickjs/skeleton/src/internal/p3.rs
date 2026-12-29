@@ -902,13 +902,17 @@ pub(crate) async fn drain_retained_work(owner: u64) {
     let js_state = ensure_initialized().await;
     let _drive_guard = spawn_drive_guard(&js_state.rt, &js_state.ctx).await;
     loop {
-        let previous = super::invocation::work_change();
+        let previous = super::invocation::work_change(owner);
         drain_invocation().await;
         js_state.rt.run_gc().await;
+        // GC can enqueue finalizers. Drain their jobs and effects before deciding to retire.
+        if run_turn_checkpoint(js_state).await {
+            continue;
+        }
         if !super::invocation::has_retained_work(owner) {
             return;
         }
-        super::invocation::await_work_change(previous).await;
+        super::invocation::await_work_change(owner, previous).await;
     }
 }
 
@@ -2508,7 +2512,7 @@ where
             Ok(())
         }
     })?;
-    let start = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+    let start = Function::new(ctx.clone(), move |ctx: Ctx<'js>, release: Function<'js>| {
         let state = if weak.get() {
             Some(super::invocation::weak_reads(&ctx, provenance)?)
         } else {
@@ -2523,6 +2527,10 @@ where
             .into_js(&ctx);
         };
 
+        state
+            .release_caches
+            .borrow_mut()
+            .push(Persistent::save(&ctx, release));
         let (promise, resolve, reject) = Promise::new(&ctx)?;
         let resolve = Persistent::save(&ctx, resolve);
         let reject = Persistent::save(&ctx, reject);
@@ -2575,7 +2583,8 @@ where
     let make: Function = ctx.eval(
         r#"(start, markWeak, checkOwner) => {
             let promise;
-            const observe = () => { checkOwner(); return promise ??= start(); };
+            const releaseCache = () => { promise = undefined; };
+            const observe = () => { checkOwner(); return promise ??= start(releaseCache); };
             return {
                 weak() { markWeak(); return this; },
                 then(resolve, reject) { return observe().then(resolve, reject); },

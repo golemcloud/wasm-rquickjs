@@ -39,14 +39,14 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{AbortHandle, LocalBoxFuture, Shared};
 use rquickjs::runtime::job_owner;
-use rquickjs::{Ctx, Exception, qjs};
+use rquickjs::{Ctx, Exception, Function, Persistent, qjs};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake};
+use std::task::{Context, Poll, Wake, Waker};
 use wit_bindgen_p3::rt::async_support::JoinHandle;
 
 /// The job owner of the runtime's own work.
@@ -61,8 +61,14 @@ thread_local! {
     static WAKE_HUB: RefCell<Option<Arc<ComponentWakeHub>>> = const { RefCell::new(None) };
     static CLOSING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static WEAK_READS: RefCell<HashMap<u64, Rc<WeakReads>>> = RefCell::new(HashMap::new());
-    static RETAINED_WORK: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
-    static WORK_CHANGE: Cell<u64> = const { Cell::new(0) };
+    static RETAINED_WORK: RefCell<HashMap<u64, RetainedWork>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Default)]
+struct RetainedWork {
+    count: usize,
+    change: u64,
+    waiter: Option<Waker>,
 }
 
 /// QuickJS calls this during settlement and GC. Only update bookkeeping and wake drivers here.
@@ -80,48 +86,63 @@ pub(crate) fn retain_owner(owner: u64, retained: bool) {
     if owner == RUNTIME_OWNER {
         return;
     }
-    RETAINED_WORK.with_borrow_mut(|owners| {
+    let wake = RETAINED_WORK.with_borrow_mut(|owners| {
+        let work = owners.get_mut(&owner)?;
         if retained {
-            *owners.entry(owner).or_default() += 1;
-        } else if let Some(count) = owners.get_mut(&owner) {
-            *count -= 1;
-            if *count == 0 {
-                owners.remove(&owner);
-            }
+            work.count += 1;
+        } else {
+            work.count = work
+                .count
+                .checked_sub(1)
+                .expect("unbalanced task retention");
         }
+        work.change = work.change.wrapping_add(1);
+        work.waiter.take()
     });
-    WORK_CHANGE.set(WORK_CHANGE.get().wrapping_add(1));
-    wake_drivers();
+    if let Some(wake) = wake {
+        wake.wake();
+    }
 }
 
-pub(crate) fn wake_drivers() {
-    WAKE_HUB.with_borrow(|hub| {
-        if let Some(hub) = hub {
-            hub.wake_by_ref();
-        }
+pub(crate) fn wake_owner(owner: u64) {
+    if owner == RUNTIME_OWNER {
+        WAKE_HUB.with_borrow(|hub| {
+            if let Some(hub) = hub {
+                hub.wake_by_ref();
+            }
+        });
+        return;
+    }
+    let wake = RETAINED_WORK.with_borrow_mut(|owners| {
+        let work = owners.get_mut(&owner)?;
+        work.change = work.change.wrapping_add(1);
+        work.waiter.take()
     });
+    if let Some(wake) = wake {
+        wake.wake();
+    }
 }
 
 pub(crate) fn has_retained_work(owner: u64) -> bool {
-    RETAINED_WORK.with_borrow(|owners| owners.contains_key(&owner))
+    RETAINED_WORK.with_borrow(|owners| owners.get(&owner).is_some_and(|work| work.count != 0))
 }
 
-pub(crate) fn work_change() -> u64 {
-    WORK_CHANGE.get()
+pub(crate) fn work_change(owner: u64) -> u64 {
+    RETAINED_WORK.with_borrow(|owners| owners.get(&owner).expect("invocation lost").change)
 }
 
-pub(crate) async fn await_work_change(previous: u64) {
-    let hub = WAKE_HUB.with_borrow(|hub| hub.as_ref().expect("runtime not initialized").clone());
-    super::runtime_services::with_component_wake(
-        futures::future::poll_fn(|_| {
-            if work_change() != previous {
+pub(crate) async fn await_work_change(owner: u64, previous: u64) {
+    futures::future::poll_fn(|cx| {
+        RETAINED_WORK.with_borrow_mut(|owners| {
+            let work = owners.get_mut(&owner).expect("invocation lost");
+            if work.change != previous {
                 Poll::Ready(())
             } else {
+                work.waiter = Some(cx.waker().clone());
                 Poll::Pending
             }
-        }),
-        hub,
-    )
+        })
+    })
     .await;
 }
 
@@ -131,6 +152,7 @@ pub(crate) struct WeakReads {
     pub(crate) closed: Cell<bool>,
     tasks: RefCell<Vec<WeakReadTask>>,
     pub(crate) unobserved: RefCell<Vec<LocalBoxFuture<'static, ()>>>,
+    pub(crate) release_caches: RefCell<Vec<Persistent<Function<'static>>>>,
 }
 
 struct WeakReadTask {
@@ -193,6 +215,20 @@ async fn close_weak_reads(owner: u64) {
             let _ = task.await;
             state.tasks.borrow_mut().pop();
         }
+        let js_state = super::p3::get_js_state();
+        loop {
+            let release = state.release_caches.borrow().last().cloned();
+            let Some(release) = release else { break };
+            super::runtime_services::with_component_context(&js_state.ctx, async move |ctx| {
+                release
+                    .restore(&ctx)
+                    .expect("weak future cache release lost")
+                    .call::<_, ()>(())
+                    .expect("failed to release weak future cache");
+            })
+            .await;
+            state.release_caches.borrow_mut().pop();
+        }
     }
 }
 
@@ -247,6 +283,7 @@ pub(crate) fn register_component_runtime(ctx: &Ctx<'_>) {
 /// jobs.
 fn redirect(owner: u64, current: u64) -> u64 {
     if RUNNING.with_borrow(|running| running.contains(&owner)) {
+        wake_owner(owner);
         WAKE_HUB.with_borrow(|hub| {
             if let Some(hub) = hub {
                 hub.wake_by_ref();
@@ -263,12 +300,14 @@ fn begin() -> u64 {
     let owner = NEXT.get();
     NEXT.set(owner.checked_add(1).expect("invocation owner overflowed"));
     RUNNING.with_borrow_mut(|running| running.insert(owner));
+    RETAINED_WORK.with_borrow_mut(|owners| owners.insert(owner, RetainedWork::default()));
     owner
 }
 
 /// Marks an owner as no longer running jobs.
 pub(crate) fn finish(owner: u64) {
     RUNNING.with_borrow_mut(|running| running.remove(&owner));
+    RETAINED_WORK.with_borrow_mut(|owners| owners.remove(&owner));
     CLOSING.with_borrow_mut(|owners| owners.remove(&owner));
     WEAK_READS.with_borrow_mut(|owners| owners.remove(&owner));
     ADOPTIONS.with_borrow_mut(|adoptions| adoptions.remove(&owner));

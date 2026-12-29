@@ -1680,7 +1680,7 @@ fn p3_future_readers_start_on_observation_and_support_forwarding() {
                     )
                     .await
                     .expect("an unused future must not retain the guest task");
-                    if mode == 6 {
+                    if matches!(mode, 3 | 6) {
                         let reader = accessor.with(|mut access| {
                             FutureReader::new(
                                 &mut access,

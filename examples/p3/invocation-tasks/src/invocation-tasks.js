@@ -3,6 +3,8 @@ import * as TaskContext from 'wasm-rquickjs:task-context';
 
 let resolveSignal;
 let resumeTask;
+let finalizerTarget;
+const finalizers = new FinalizationRegistry(() => note('finalizer:ran'));
 const signal = new Promise((resolve) => {
     resolveSignal = resolve;
 });
@@ -35,6 +37,20 @@ export async function waitForSignal(name) {
 export async function park(name) {
     const task = TaskContext.capture();
     if (!TaskContext.isCurrent(task)) throw new Error('capture lost the current task');
+    if (name === 'throwing-scheduler') {
+        process.once('uncaughtException', error => note(`${name}:error:${error.message}`));
+        resumeTask = () => {
+            TaskContext.enqueue(task, () => {
+                note(`${name}:first`);
+                throw new Error('scheduler callback failure');
+            });
+            TaskContext.enqueue(task, () => {
+                note(`${name}:second`);
+                TaskContext.close(task);
+            });
+        };
+        return name;
+    }
     resumeTask = () => TaskContext.enqueue(task, async () => {
         if (!TaskContext.isCurrent(task)) throw new Error('callback ran on the wrong task');
         note(`${name}:framework-current`);
@@ -58,6 +74,13 @@ export async function park(name) {
 }
 
 export async function discardReaction(name) {
+    if (name === 'finalizer') {
+        const target = { probe: globalThis.__wasm_rquickjs_new_gc_probe() };
+        target.self = target;
+        finalizerTarget = new WeakRef(target);
+        finalizers.register(target, globalThis.__wasm_rquickjs_new_gc_probe());
+        return name;
+    }
     TaskContext.capture();
     const abandoned = new Promise(() => {});
     void abandoned.then(() => abandoned);
@@ -89,6 +112,9 @@ export async function startTimer(name, delayMs) {
 export const drained = { startTimer };
 
 export async function quick(name) {
+    if (name === 'inspect-gc') {
+        note(`${name}:collected:${finalizerTarget.deref() === undefined}:drops:${globalThis.__wasm_rquickjs_gc_snapshot()[3]}`);
+    }
     note(`${name}:quick`);
     return name;
 }

@@ -467,6 +467,84 @@ fn a_parked_reaction_retains_its_task_after_the_result() {
 }
 
 #[test]
+fn a_throwing_framework_callback_does_not_stall_the_next_callback() {
+    for features in ["", "post-return-drain"] {
+        let (_temp, wasm) = component_with_features(features);
+        block_on_with_timeout(async {
+            let Instance {
+                mut store,
+                bindings,
+                attribution,
+                resume_framework,
+                ..
+            } = instantiate(&wasm).await?;
+            store
+                .run_concurrent(async |accessor| -> Result<()> {
+                    attribution.arm("throwing-scheduler");
+                    assert_eq!(
+                        bindings
+                            .call_park(accessor, "throwing-scheduler".into())
+                            .await?,
+                        "throwing-scheduler"
+                    );
+                    attribution.arm("framework");
+                    resume_framework
+                        .call_concurrent(accessor, &[], &mut [])
+                        .await?;
+                    wait_for_finish(&attribution, &["throwing-scheduler"]).await;
+                    Ok(())
+                })
+                .await??;
+            let events = attribution.events();
+            assert_attributed(
+                &events,
+                "throwing-scheduler",
+                &["first", "error:scheduler callback failure", "second"],
+            );
+            assert!(
+                at(&events, "record:throwing-scheduler:first")
+                    < at(&events, "record:throwing-scheduler:second")
+            );
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn gc_finalizers_run_before_the_invocations_task_finishes() {
+    let (_temp, wasm) = component();
+    block_on_with_timeout(async {
+        let Instance {
+            mut store,
+            bindings,
+            attribution,
+            ..
+        } = instantiate(&wasm).await?;
+        store
+            .run_concurrent(async |accessor| -> Result<()> {
+                attribution.arm("finalizer");
+                assert_eq!(
+                    bindings
+                        .call_discard_reaction(accessor, "finalizer".into())
+                        .await?,
+                    "finalizer"
+                );
+                wait_for_finish(&attribution, &["finalizer"]).await;
+                attribution.arm("inspect-gc");
+                bindings.call_quick(accessor, "inspect-gc".into()).await?;
+                wait_for_finish(&attribution, &["inspect-gc"]).await;
+                Ok(())
+            })
+            .await??;
+        let events = attribution.events();
+        assert_attributed(&events, "finalizer", &["ran"]);
+        assert!(at(&events, "record:finalizer:ran") < at(&events, "finish:finalizer"));
+        assert_attributed(&events, "inspect-gc", &["collected:true:drops:2"]);
+        Ok(())
+    });
+}
+
+#[test]
 fn a_parked_reaction_does_not_block_a_draining_export_result() {
     parked_reaction("");
 }
@@ -1037,4 +1115,63 @@ fn a_second_promise_hook_consumer_and_job_routing_share_the_hook() {
         "b",
         &["effect-1", "after-first:2", "effect-2", "after-second:2"],
     );
+}
+
+#[test]
+#[ignore = "manual timing comparison; no machine-dependent latency threshold"]
+fn measure_unrelated_work_with_parked_invocations() {
+    let (_temp, wasm) = component();
+    block_on_with_timeout(async {
+        let Instance {
+            mut store,
+            bindings,
+            attribution,
+            resume_framework,
+            ..
+        } = instantiate(&wasm).await?;
+        store
+            .run_concurrent(async |accessor| -> Result<()> {
+                attribution.arm("warm");
+                bindings.call_background(accessor, "warm".into(), 0).await?;
+                let mut parked = 0;
+                for count in [0, 1, 8, 32, 0] {
+                    if count == 0 && parked > 0 {
+                        attribution.arm("framework");
+                        resume_framework
+                            .call_concurrent(accessor, &[], &mut [])
+                            .await?;
+                        attribution.arm("sender");
+                        bindings
+                            .call_send_signal(accessor, "sender".into(), 0)
+                            .await?;
+                        futures::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+                        parked = 0;
+                    }
+                    while parked < count {
+                        let name = format!("p{parked}");
+                        attribution.arm(&name);
+                        assert_eq!(bindings.call_park(accessor, name.clone()).await?, name);
+                        parked += 1;
+                    }
+                    // Give the runtime the same settling interval at each measurement point.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let started = Instant::now();
+                    for j in 0..5 {
+                        let name = format!("q{count}:{j}");
+                        attribution.arm(&name);
+                        assert_eq!(
+                            bindings.call_background(accessor, name.clone(), 0).await?,
+                            name
+                        );
+                    }
+                    eprintln!(
+                        "parked={count}: five background calls {:?}",
+                        started.elapsed()
+                    );
+                }
+                Ok(())
+            })
+            .await??;
+        Ok(())
+    });
 }
