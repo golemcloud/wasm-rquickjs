@@ -141,6 +141,9 @@ async fn engine_gc_zeroes_blocks_freed_by_resizing(
     // Away from the allocator metadata at the start of a freed block, and from small blocks that
     // the allocator may carve from it.
     const MARGIN: usize = 64 * 1024;
+    // A shrink frees the released tail as a block of its own, so the allocator writes the header
+    // of that block right after the shrunk buffer.
+    const TAIL_HEADER: usize = 64;
     let pattern = |i: usize| (i * 167 + 13) as u8;
 
     let mut instance = TestInstance::new_with_host_memories(compiled.wasm_path()).await?;
@@ -162,6 +165,7 @@ async fn engine_gc_zeroes_blocks_freed_by_resizing(
             anyhow::bail!("expected the resized buffer address");
         };
         let new_range = new_address as usize..new_address as usize + new_length;
+        let tail_header = new_range.end..new_range.end + TAIL_HEADER;
         if new_length < old_length {
             assert_eq!(
                 new_address as usize, old_address,
@@ -174,7 +178,7 @@ async fn engine_gc_zeroes_blocks_freed_by_resizing(
         let old_bytes = instance.read_guest_memory(window.start, window.len());
         let stale = window
             .zip(old_bytes)
-            .filter(|(at, byte)| !new_range.contains(at) && *byte != 0)
+            .filter(|(at, byte)| !new_range.contains(at) && !tail_header.contains(at) && *byte != 0)
             .count();
         assert_eq!(
             stale, 0,
@@ -192,6 +196,42 @@ async fn engine_gc_zeroes_blocks_freed_by_resizing(
         );
         (address, length) = (new_address, new_length);
     }
+    Ok(())
+}
+
+/// A shrink gives the released tail back to the allocator. Linear memory cannot grow after the
+/// buffer reached 4 MiB, so growing it again to 2 MiB after a shrink to 1 MiB fits only in the
+/// released tail.
+#[test]
+async fn engine_gc_reuses_the_tail_that_shrinking_releases(
+    #[tagged_as("engine_gc")] compiled: &CompiledTest,
+) -> anyhow::Result<()> {
+    const MIB: u32 = 1024 * 1024;
+    let pattern = |i: usize| (i * 167 + 13) as u8;
+
+    let mut instance = TestInstance::new_with_host_memories(compiled.wasm_path()).await?;
+    invoke(&mut instance, "allocate-resizable-buffer").await?;
+    let resize = async |instance: &mut TestInstance, length: u32| {
+        instance
+            .invoke(None, "resize-resizable-buffer", &[Val::U32(length)])
+            .await
+    };
+    resize(&mut instance, 4 * MIB).await?;
+    instance.set_linear_memory_limit(instance.guest_memory_size());
+
+    resize(&mut instance, MIB).await?;
+    let Some(Val::U32(address)) = resize(&mut instance, 2 * MIB)
+        .await
+        .map_err(|error| error.context("growing the buffer into the released tail"))?
+    else {
+        anyhow::bail!("expected the resized buffer address");
+    };
+
+    let kept = instance.read_guest_memory(address as usize, MIB as usize);
+    assert!(
+        kept.iter().enumerate().all(|(i, byte)| *byte == pattern(i)),
+        "shrinking and growing the buffer must keep its first MiB"
+    );
     Ok(())
 }
 

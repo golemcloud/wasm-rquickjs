@@ -426,8 +426,8 @@ existing snapshot-extraction panic.
 uses, zeroes every freed block of 64 KiB or more. Linear memory never shrinks, so without this a
 host that captures the memory of an idle instance would also store the stale contents of large
 freed buffers. Only the allocator metadata at the start of such a block stays nonzero. A large
-block shrinks in place: the allocator zeroes the released tail and frees it with the rest of the
-block, so a shrink never needs a second block. QuickJS
+block shrinks in place: the allocator zeroes the released tail and then frees it as a block of
+its own, which is free for reuse at once, so a shrink never needs a second block. QuickJS
 reports an allocation that Rust cannot describe, because with its allocator header it exceeds
 `isize::MAX`, as out of memory. On wasm32 this is any allocation above 2 GiB minus 24 bytes, such
 as a resizable `ArrayBuffer` grown to `INT32_MAX` bytes.
