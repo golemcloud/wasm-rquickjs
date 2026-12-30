@@ -11,4 +11,9 @@ declare module 'engine-gc' {
   export function failedImports(): boolean;
   export function sharedBodyErrors(): boolean;
   export function typedBuffers(): boolean;
+  export function allocateLargeBuffer(): number;
+  export function releaseLargeBuffer(): void;
+  export function resizeBeyondAddressSpace(initial: number): boolean;
+  export function allocateResizableBuffer(): number;
+  export function resizeResizableBuffer(length: number): number;
 }
