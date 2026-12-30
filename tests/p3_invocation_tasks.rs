@@ -221,6 +221,7 @@ struct Instance {
     sync_timer: Func,
     /// The synchronous `sync-hand-over` export, called untyped like `sync_timer`.
     sync_hand_over: Func,
+    resume_framework: Func,
     attribution: Attribution,
     stderr: MemoryOutputPipe,
 }
@@ -262,11 +263,15 @@ async fn instantiate(component_path: &Utf8Path) -> Result<Instance> {
     let sync_hand_over = instance
         .get_func(&mut store, "sync-hand-over")
         .expect("sync-hand-over is exported");
+    let resume_framework = instance
+        .get_func(&mut store, "resume-framework")
+        .expect("resume-framework is exported");
     Ok(Instance {
         store,
         bindings,
         sync_timer,
         sync_hand_over,
+        resume_framework,
         attribution,
         stderr,
     })
@@ -457,6 +462,168 @@ fn assert_attributed(events: &[Event], call: &str, labels: &[impl AsRef<str>]) {
 }
 
 #[test]
+fn a_parked_reaction_retains_its_task_after_the_result() {
+    parked_reaction("post-return-drain");
+}
+
+#[test]
+fn a_throwing_framework_callback_does_not_stall_the_next_callback() {
+    for features in ["", "post-return-drain"] {
+        let (_temp, wasm) = component_with_features(features);
+        block_on_with_timeout(async {
+            let Instance {
+                mut store,
+                bindings,
+                attribution,
+                resume_framework,
+                ..
+            } = instantiate(&wasm).await?;
+            store
+                .run_concurrent(async |accessor| -> Result<()> {
+                    attribution.arm("throwing-scheduler");
+                    assert_eq!(
+                        bindings
+                            .call_park(accessor, "throwing-scheduler".into())
+                            .await?,
+                        "throwing-scheduler"
+                    );
+                    attribution.arm("framework");
+                    resume_framework
+                        .call_concurrent(accessor, &[], &mut [])
+                        .await?;
+                    wait_for_finish(&attribution, &["throwing-scheduler"]).await;
+                    Ok(())
+                })
+                .await??;
+            let events = attribution.events();
+            assert_attributed(
+                &events,
+                "throwing-scheduler",
+                &["first", "error:scheduler callback failure", "second"],
+            );
+            assert!(
+                at(&events, "record:throwing-scheduler:first")
+                    < at(&events, "record:throwing-scheduler:second")
+            );
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn gc_finalizers_run_before_the_invocations_task_finishes() {
+    let (_temp, wasm) = component();
+    block_on_with_timeout(async {
+        let Instance {
+            mut store,
+            bindings,
+            attribution,
+            ..
+        } = instantiate(&wasm).await?;
+        store
+            .run_concurrent(async |accessor| -> Result<()> {
+                attribution.arm("finalizer");
+                assert_eq!(
+                    bindings
+                        .call_discard_reaction(accessor, "finalizer".into())
+                        .await?,
+                    "finalizer"
+                );
+                wait_for_finish(&attribution, &["finalizer"]).await;
+                attribution.arm("inspect-gc");
+                bindings.call_quick(accessor, "inspect-gc".into()).await?;
+                wait_for_finish(&attribution, &["inspect-gc"]).await;
+                Ok(())
+            })
+            .await??;
+        let events = attribution.events();
+        assert_attributed(&events, "finalizer", &["ran"]);
+        assert!(at(&events, "record:finalizer:ran") < at(&events, "finish:finalizer"));
+        assert_attributed(&events, "inspect-gc", &["collected:true:drops:2"]);
+        Ok(())
+    });
+}
+
+#[test]
+fn a_parked_reaction_does_not_block_a_draining_export_result() {
+    parked_reaction("");
+}
+
+fn parked_reaction(features: &str) {
+    let (_temp, wasm) = component_with_features(features);
+    let events = block_on_with_timeout(async {
+        let Instance {
+            mut store,
+            bindings,
+            attribution,
+            resume_framework,
+            ..
+        } = instantiate(&wasm).await?;
+        store
+            .run_concurrent(async |accessor| -> Result<()> {
+                attribution.arm("a");
+                assert_eq!(bindings.call_park(accessor, "a".into()).await?, "a");
+                attribution.result("a");
+                attribution.arm("discarded");
+                assert_eq!(
+                    bindings
+                        .call_discard_reaction(accessor, "discarded".into())
+                        .await?,
+                    "discarded"
+                );
+                wait_for_finish(&attribution, &["discarded"]).await;
+                assert!(!attribution.finished("a"), "{:#?}", attribution.events());
+                attribution.arm("framework");
+                resume_framework
+                    .call_concurrent(accessor, &[], &mut [])
+                    .await?;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !attribution
+                    .events()
+                    .iter()
+                    .any(|e| e.what == "record:a:framework-done")
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "framework callback did not resume: {:#?}",
+                        attribution.events()
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(
+                    !attribution.finished("a"),
+                    "the promise reaction still retains a"
+                );
+                attribution.arm("b");
+                assert_eq!(
+                    bindings.call_send_signal(accessor, "b".into(), 0).await?,
+                    "b"
+                );
+                wait_for_finish(&attribution, &["a", "b"]).await;
+                Ok(())
+            })
+            .await??;
+        Ok(attribution.events())
+    });
+    assert_attributed(
+        &events,
+        "a",
+        &[
+            "continued-from-b",
+            "late-effect",
+            "continued-job",
+            "framework-current",
+            "framework-effect",
+            "framework-done",
+        ],
+    );
+    assert_attributed(&events, "b", &["effect", "send", "sent"]);
+    assert!(at(&events, "result:a") < at(&events, "record:a:continued-from-b"));
+    assert!(at(&events, "record:a:continued-job") < at(&events, "finish:a"));
+    assert!(at(&events, "record:a:framework-done") < at(&events, "finish:a"));
+}
+
+#[test]
 fn each_call_runs_its_jobs_and_timers_on_its_own_task() {
     let (_temp, wasm) = component();
     let (events, results) = block_on_with_timeout(async {
@@ -492,6 +659,100 @@ fn each_call_runs_its_jobs_and_timers_on_its_own_task() {
     assert_eq!(results, ["a", "b"]);
     assert_attributed(&events, "a", &background_labels());
     assert_attributed(&events, "b", &background_labels());
+}
+
+#[test]
+fn explicit_enqueue_wakes_an_active_export() {
+    for features in ["post-return-drain", ""] {
+        let (_temp, wasm) = component_with_features(features);
+        block_on_with_timeout(async {
+            let Instance {
+                mut store,
+                bindings,
+                attribution,
+                ..
+            } = instantiate(&wasm).await?;
+            store
+                .run_concurrent(async |accessor| -> Result<()> {
+                    attribution.arm("active");
+                    let calls = async {
+                        futures::join!(
+                            bindings.call_wait_for_signal(accessor, "active".into()),
+                            async {
+                                while !attribution
+                                    .events()
+                                    .iter()
+                                    .any(|e| e.what == "record:active:waiting")
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                attribution.arm("enqueue");
+                                bindings
+                                    .call_send_signal(accessor, "enqueue".into(), 0)
+                                    .await
+                            }
+                        )
+                    };
+                    let (a, b) = tokio::time::timeout(Duration::from_secs(5), calls)
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("stalled {features}: {:?}", attribution.events())
+                        });
+                    assert_eq!(a?, "active:callback");
+                    assert_eq!(b?, "callback");
+                    wait_for_finish(&attribution, &["active", "enqueue"]).await;
+                    Ok(())
+                })
+                .await??;
+            assert_attributed(
+                &attribution.events(),
+                "active",
+                &["waiting", "ran", "continued-from-callback", "continued-job"],
+            );
+            assert_attributed(&attribution.events(), "enqueue", &["queued"]);
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn await_and_custom_species_retain_only_registered_reactions() {
+    let (_temp, wasm) = component();
+    for name in ["await", "species", "nested"] {
+        block_on_with_timeout(async {
+            let Instance {
+                mut store,
+                bindings,
+                attribution,
+                ..
+            } = instantiate(&wasm).await?;
+            store
+                .run_concurrent(async |accessor| -> Result<()> {
+                    attribution.arm(name);
+                    assert_eq!(bindings.call_park(accessor, name.into()).await?, name);
+                    attribution.arm("incidental");
+                    assert_eq!(
+                        bindings
+                            .call_discard_reaction(accessor, "incidental".into())
+                            .await?,
+                        "incidental"
+                    );
+                    wait_for_finish(&attribution, &["incidental"]).await;
+                    attribution.arm("b");
+                    bindings.call_send_signal(accessor, "b".into(), 0).await?;
+                    wait_for_finish(&attribution, &[name, "b"]).await;
+                    Ok(())
+                })
+                .await??;
+            let events = attribution.events();
+            assert_attributed(&events, name, &["continued-from-b"]);
+            if name == "species" {
+                assert_attributed(&events, name, &["resolve", "next-job"]);
+                assert!(!events.iter().any(|e| e.what.contains("unexpected-reject")));
+            }
+            Ok(())
+        });
+    }
 }
 
 #[test]
@@ -948,4 +1209,63 @@ fn a_second_promise_hook_consumer_and_job_routing_share_the_hook() {
         "b",
         &["effect-1", "after-first:2", "effect-2", "after-second:2"],
     );
+}
+
+#[test]
+#[ignore = "manual timing comparison; no machine-dependent latency threshold"]
+fn measure_unrelated_work_with_parked_invocations() {
+    let (_temp, wasm) = component();
+    block_on_with_timeout(async {
+        let Instance {
+            mut store,
+            bindings,
+            attribution,
+            resume_framework,
+            ..
+        } = instantiate(&wasm).await?;
+        store
+            .run_concurrent(async |accessor| -> Result<()> {
+                attribution.arm("warm");
+                bindings.call_background(accessor, "warm".into(), 0).await?;
+                let mut parked = 0;
+                for count in [0, 1, 8, 32, 0] {
+                    if count == 0 && parked > 0 {
+                        attribution.arm("framework");
+                        resume_framework
+                            .call_concurrent(accessor, &[], &mut [])
+                            .await?;
+                        attribution.arm("sender");
+                        bindings
+                            .call_send_signal(accessor, "sender".into(), 0)
+                            .await?;
+                        futures::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+                        parked = 0;
+                    }
+                    while parked < count {
+                        let name = format!("p{parked}");
+                        attribution.arm(&name);
+                        assert_eq!(bindings.call_park(accessor, name.clone()).await?, name);
+                        parked += 1;
+                    }
+                    // Give the runtime the same settling interval at each measurement point.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let started = Instant::now();
+                    for j in 0..5 {
+                        let name = format!("q{count}:{j}");
+                        attribution.arm(&name);
+                        assert_eq!(
+                            bindings.call_background(accessor, name.clone(), 0).await?,
+                            name
+                        );
+                    }
+                    eprintln!(
+                        "parked={count}: five background calls {:?}",
+                        started.elapsed()
+                    );
+                }
+                Ok(())
+            })
+            .await??;
+        Ok(())
+    });
 }

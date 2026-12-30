@@ -23,6 +23,12 @@ world invocation-tasks {
   export background: async func(name: string, delay-ms: u32) -> string;
   // Awaits a promise that `send-signal` resolves.
   export wait-for-signal: async func(name: string) -> string;
+  // Returns with a background reaction waiting for `send-signal`.
+  export park: async func(name: string) -> string;
+  // Leaves an unreachable reaction cycle that must not retain the call's task.
+  export discard-reaction: async func(name: string) -> string;
+  // Queues the parked framework callback without settling a promise.
+  export resume-framework: func();
   // Resolves the promise `wait-for-signal` awaits after a host effect.
   export send-signal: async func(name: string, delay-ms: u32) -> string;
   // Sets a timer that records after `delay-ms` and returns at once.

@@ -117,6 +117,7 @@ pub fn generate_export_module(context: &GeneratorContext) -> anyhow::Result<Vec<
 
 const CUSTOM_INVOCATION_CONTEXT_DTS: &str = include_str!("custom_invocation_context.d.ts");
 const IMPORT_ABORT_DTS: &str = include_str!("import_abort.d.ts");
+const TASK_CONTEXT_DTS: &str = include_str!("task_context.d.ts");
 
 pub fn generate_import_modules(context: &GeneratorContext) -> anyhow::Result<Vec<Utf8PathBuf>> {
     let mut results = Vec::new();
@@ -149,6 +150,10 @@ pub fn generate_import_modules(context: &GeneratorContext) -> anyhow::Result<Vec
                 .is_some_and(|(_, iface)| iface.functions.values().any(|f| is_async(&f)))
         });
     if has_async_imports {
+        let target = context.output.join("wasm-rquickjs-task-context.d.ts");
+        std::fs::write(&target, TASK_CONTEXT_DTS)
+            .map_err(|e| anyhow!("Failed to write TypeScript definitions: {e}"))?;
+        results.push(target);
         let target = context.output.join("wasm-rquickjs-import-abort.d.ts");
         std::fs::write(&target, IMPORT_ABORT_DTS)
             .map_err(|e| anyhow!("Failed to write TypeScript definitions: {e}"))?;

@@ -12,9 +12,10 @@ mod common;
 
 #[test_gen]
 fn gen_dts_tests(r: &mut DynamicTestRegistration) {
-    for example_path in
-        collect_example_paths(&["examples/runtime", "examples/compilation"]).unwrap()
-    {
+    let mut examples =
+        collect_example_paths(&["examples/runtime", "examples/compilation"]).unwrap();
+    examples.push(Utf8PathBuf::from("examples/p3/invocation-tasks"));
+    for example_path in examples {
         let example_path_clone = example_path.clone();
         let example_name = example_path.file_name().unwrap().to_string();
 
