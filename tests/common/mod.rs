@@ -3917,6 +3917,22 @@ impl TestInstance {
     /// Copies `len` bytes at `address` out of the largest guest linear memory. The instance must
     /// come from [`TestInstance::new_with_host_memories`]. The guest does not run during the
     /// copy, because no call is in progress while the caller holds `&self`.
+    /// The size of the guest's linear memory in bytes.
+    pub fn guest_memory_size(&self) -> usize {
+        let memories = self
+            .host_memories
+            .as_ref()
+            .expect("the instance does not use host memories");
+        memories
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|region| region.lock().unwrap().1)
+            .max()
+            .expect("the instance has no linear memory")
+    }
+
     pub fn read_guest_memory(&self, address: usize, len: usize) -> Vec<u8> {
         let memories = self
             .host_memories

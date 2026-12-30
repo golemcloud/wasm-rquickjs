@@ -14,6 +14,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 /// freed block under this size can still leave whole 4 KiB pages dirty with stale bytes.
 const ZERO_ON_FREE_MIN_SIZE: usize = 64 * 1024;
 
+/// The largest alignment for which the system realloc of the Rust standard library calls the
+/// realloc of wasi-libc, when the new size is at least the alignment. Otherwise it moves the block
+/// through a second block, so such a block shrinks like a growing block.
+const SYSTEM_REALLOC_ALIGN: usize = 8;
+
 struct ZeroLargeFrees;
 
 #[global_allocator]
@@ -41,23 +46,28 @@ unsafe impl GlobalAlloc for ZeroLargeFrees {
         if layout.size() < ZERO_ON_FREE_MIN_SIZE {
             return unsafe { System.realloc(ptr, layout, new_size) };
         }
-        if new_size <= layout.size() {
-            // A shrink keeps the block in place and zeroes the released tail. The tail stays part
-            // of the block until `dealloc` frees the whole block. The system realloc would free
-            // the tail without zeroing it, and a move would need a second block, so a shrink near
-            // the memory limit could fail.
+        if new_size <= layout.size()
+            && layout.align() <= SYSTEM_REALLOC_ALIGN
+            && layout.align() <= new_size
+        {
+            // The released tail is zeroed, then the system realloc shrinks the block. The
+            // allocator of wasi-libc, dlmalloc, shrinks a block in place: it splits the chunk and
+            // frees the tail, so the tail is free for reuse and the block keeps the layout of
+            // `new_size`. It maps no chunks, so a shrink needs no second block and cannot fail,
+            // and the zeroed tail never belongs to a block that the caller still holds.
             unsafe { ptr.add(new_size).write_bytes(0, layout.size() - new_size) };
-            return ptr;
+            std::hint::black_box(ptr);
+            return unsafe { System.realloc(ptr, layout, new_size) };
         }
         // The system realloc frees a block that it moves without zeroing the freed bytes, so a
-        // large block grows through `dealloc`.
+        // large block grows, or shrinks with a large alignment, through `dealloc`.
         let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
             return std::ptr::null_mut();
         };
         let new_ptr = unsafe { self.alloc(new_layout) };
         if !new_ptr.is_null() {
             unsafe {
-                std::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size());
+                std::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
                 self.dealloc(ptr, layout);
             }
         }
