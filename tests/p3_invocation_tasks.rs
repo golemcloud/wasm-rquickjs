@@ -662,6 +662,100 @@ fn each_call_runs_its_jobs_and_timers_on_its_own_task() {
 }
 
 #[test]
+fn explicit_enqueue_wakes_an_active_export() {
+    for features in ["post-return-drain", ""] {
+        let (_temp, wasm) = component_with_features(features);
+        block_on_with_timeout(async {
+            let Instance {
+                mut store,
+                bindings,
+                attribution,
+                ..
+            } = instantiate(&wasm).await?;
+            store
+                .run_concurrent(async |accessor| -> Result<()> {
+                    attribution.arm("active");
+                    let calls = async {
+                        futures::join!(
+                            bindings.call_wait_for_signal(accessor, "active".into()),
+                            async {
+                                while !attribution
+                                    .events()
+                                    .iter()
+                                    .any(|e| e.what == "record:active:waiting")
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                attribution.arm("enqueue");
+                                bindings
+                                    .call_send_signal(accessor, "enqueue".into(), 0)
+                                    .await
+                            }
+                        )
+                    };
+                    let (a, b) = tokio::time::timeout(Duration::from_secs(5), calls)
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("stalled {features}: {:?}", attribution.events())
+                        });
+                    assert_eq!(a?, "active:callback");
+                    assert_eq!(b?, "callback");
+                    wait_for_finish(&attribution, &["active", "enqueue"]).await;
+                    Ok(())
+                })
+                .await??;
+            assert_attributed(
+                &attribution.events(),
+                "active",
+                &["waiting", "ran", "continued-from-callback", "continued-job"],
+            );
+            assert_attributed(&attribution.events(), "enqueue", &["queued"]);
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn await_and_custom_species_retain_only_registered_reactions() {
+    let (_temp, wasm) = component();
+    for name in ["await", "species", "nested"] {
+        block_on_with_timeout(async {
+            let Instance {
+                mut store,
+                bindings,
+                attribution,
+                ..
+            } = instantiate(&wasm).await?;
+            store
+                .run_concurrent(async |accessor| -> Result<()> {
+                    attribution.arm(name);
+                    assert_eq!(bindings.call_park(accessor, name.into()).await?, name);
+                    attribution.arm("incidental");
+                    assert_eq!(
+                        bindings
+                            .call_discard_reaction(accessor, "incidental".into())
+                            .await?,
+                        "incidental"
+                    );
+                    wait_for_finish(&attribution, &["incidental"]).await;
+                    attribution.arm("b");
+                    bindings.call_send_signal(accessor, "b".into(), 0).await?;
+                    wait_for_finish(&attribution, &[name, "b"]).await;
+                    Ok(())
+                })
+                .await??;
+            let events = attribution.events();
+            assert_attributed(&events, name, &["continued-from-b"]);
+            if name == "species" {
+                assert_attributed(&events, name, &["resolve", "next-job"]);
+                assert!(!events.iter().any(|e| e.what.contains("unexpected-reject")));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[test]
 fn a_continuation_runs_on_the_task_of_the_call_that_awaits() {
     let (_temp, wasm) = component();
     let (events, results) = block_on_with_timeout(async {

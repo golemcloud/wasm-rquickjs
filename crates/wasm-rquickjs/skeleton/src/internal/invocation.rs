@@ -71,16 +71,6 @@ struct RetainedWork {
     waiter: Option<Waker>,
 }
 
-/// QuickJS calls this during settlement and GC. Only update bookkeeping and wake drivers here.
-unsafe extern "C" fn reaction_lifetime(
-    _rt: *mut qjs::JSRuntime,
-    owner: u64,
-    retained: bool,
-    _opaque: *mut std::ffi::c_void,
-) {
-    retain_owner(owner, retained);
-}
-
 /// Retains a dormant task for a reaction or a framework scheduling handle.
 pub(crate) fn retain_owner(owner: u64, retained: bool) {
     if owner == RUNTIME_OWNER {
@@ -105,14 +95,12 @@ pub(crate) fn retain_owner(owner: u64, retained: bool) {
 }
 
 pub(crate) fn wake_owner(owner: u64) {
-    if owner == RUNTIME_OWNER {
-        WAKE_HUB.with_borrow(|hub| {
-            if let Some(hub) = hub {
-                hub.wake_by_ref();
-            }
-        });
-        return;
-    }
+    // A task still inside its export has a driver but no retained-work waiter yet.
+    WAKE_HUB.with_borrow(|hub| {
+        if let Some(hub) = hub {
+            hub.wake_by_ref();
+        }
+    });
     let wake = RETAINED_WORK.with_borrow_mut(|owners| {
         let work = owners.get_mut(&owner)?;
         work.change = work.change.wrapping_add(1);
@@ -266,7 +254,6 @@ pub(crate) fn register_component_runtime(ctx: &Ctx<'_>) {
         .clone();
     WAKE_HUB.set(Some(hub));
     unsafe {
-        qjs::JS_SetPromiseReactionHook(rt, Some(reaction_lifetime), std::ptr::null_mut());
         job_owner::set_redirect(rt, Some(redirect));
         job_owner::set(rt, current());
     }
@@ -284,11 +271,6 @@ pub(crate) fn register_component_runtime(ctx: &Ctx<'_>) {
 fn redirect(owner: u64, current: u64) -> u64 {
     if RUNNING.with_borrow(|running| running.contains(&owner)) {
         wake_owner(owner);
-        WAKE_HUB.with_borrow(|hub| {
-            if let Some(hub) = hub {
-                hub.wake_by_ref();
-            }
-        });
         owner
     } else {
         current

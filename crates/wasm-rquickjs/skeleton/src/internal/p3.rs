@@ -96,6 +96,7 @@ impl JsState {
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         super::runtime_services::with_component_context(&self.ctx, async |ctx| {
+            super::promise_hook::track_continuations(&ctx).expect("install continuation tracking");
             // Table holding live exported resource instances (see `RESOURCE_TABLE_NAME`). Must exist
             // before any exported resource is constructed or any resource handle is lowered to JS.
             ctx.globals()

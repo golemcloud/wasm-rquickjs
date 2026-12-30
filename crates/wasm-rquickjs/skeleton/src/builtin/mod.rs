@@ -32,7 +32,7 @@ mod formdata_node;
 mod fs;
 mod gc;
 mod import_abort;
-mod task_context;
+pub(crate) mod task_context;
 #[cfg(feature = "test-observability")]
 pub(crate) use gc::install_observability as install_gc_observability;
 mod http;

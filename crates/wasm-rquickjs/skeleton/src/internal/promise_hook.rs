@@ -8,7 +8,7 @@
 //! The dispatcher is installed on a runtime only when a consumer asks for it, so a runtime whose
 //! consumers never need promise events pays nothing for them.
 
-use rquickjs::{Ctx, JsLifetime, qjs};
+use rquickjs::{Ctx, Function, JsLifetime, Value, qjs};
 use std::cell::{Cell, RefCell};
 
 /// A promise hook event: the hook type, the promise, and, for `JS_PROMISE_HOOK_INIT`, its parent
@@ -24,18 +24,75 @@ thread_local! {
 
 /// Per-runtime state.
 #[derive(JsLifetime)]
-struct RuntimeHook {
+struct RuntimeHook<'js> {
     installed: Cell<bool>,
+    observer: RefCell<Option<Function<'js>>>,
+    job_error: Cell<Option<Value<'js>>>,
 }
 
 pub(crate) fn initialize(ctx: &Ctx<'_>) {
     ctx.store_userdata(RuntimeHook {
         installed: Cell::new(false),
+        observer: RefCell::new(None),
+        job_error: Cell::new(None),
     })
     .expect("Failed to initialize promise hook state");
     if WANTED.get() {
         install(ctx);
     }
+}
+
+fn intrinsic_then<'js>(
+    ctx: Ctx<'js>,
+    source: rquickjs::Promise<'js>,
+    fulfilled: Function<'js>,
+    rejected: Function<'js>,
+) -> rquickjs::Result<Value<'js>> {
+    unsafe {
+        let raw = ctx.as_raw().as_ptr();
+        let child =
+            qjs::JS_PromiseThen(raw, source.as_raw(), fulfilled.as_raw(), rejected.as_raw());
+        if qjs::JS_IsException(child) {
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(Value::from_raw(ctx, child))
+    }
+}
+
+// QuickJS converts ordinary handler throws to rejections. Only a private, uncatchable
+// error crosses that boundary; AFTER restores the exact value before the job returns.
+fn throw_job_error<'js>(ctx: Ctx<'js>, reason: Value<'js>) -> rquickjs::Result<()> {
+    let raw = ctx.as_raw().as_ptr();
+    unsafe {
+        let marker = qjs::JS_NewError(raw);
+        if !qjs::JS_IsException(marker) {
+            ctx.userdata::<RuntimeHook>()
+                .unwrap()
+                .job_error
+                .set(Some(reason));
+            qjs::JS_SetUncatchableError(raw, marker);
+            qjs::JS_Throw(raw, marker);
+        }
+    }
+    Err(rquickjs::Error::Exception)
+}
+
+pub(crate) fn track_continuations(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    use crate::builtin::task_context::native_module::{capture, close};
+    let setup: Function = ctx.eval(include_str!("continuations.js"))?;
+    let observer: Function = setup.call((
+        Function::new(ctx.clone(), capture)?,
+        Function::new(ctx.clone(), close)?,
+        Function::new(ctx.clone(), intrinsic_then)?,
+        Function::new(ctx.clone(), |value: rquickjs::Value<'_>| value.is_promise())?,
+        Function::new(ctx.clone(), throw_job_error)?,
+    ))?;
+    ctx.userdata::<RuntimeHook>()
+        .unwrap()
+        .observer
+        .replace(Some(observer));
+    install(ctx);
+    Ok(())
 }
 
 /// Adds `consumer`, once, and installs the dispatcher on `ctx`'s runtime and on every runtime
@@ -69,12 +126,43 @@ fn install(ctx: &Ctx<'_>) {
 }
 
 unsafe extern "C" fn dispatch(
-    _ctx: *mut qjs::JSContext,
+    ctx: *mut qjs::JSContext,
     hook_type: qjs::JSPromiseHookType,
     promise: qjs::JSValue,
     parent: qjs::JSValue,
     _opaque: *mut std::ffi::c_void,
 ) {
+    if (hook_type == qjs::JSPromiseHookType_JS_PROMISE_HOOK_INIT
+        && !unsafe { qjs::JS_IsUndefined(parent) })
+        || hook_type == qjs::JSPromiseHookType_JS_PROMISE_HOOK_BEFORE
+    {
+        // The hook runs with the runtime locked. The observer only uses captured intrinsics.
+        let context = unsafe { Ctx::from_raw(std::ptr::NonNull::new(ctx).unwrap()) };
+        let observer = context
+            .userdata::<RuntimeHook>()
+            .and_then(|state| state.observer.borrow().clone());
+        if let Some(callback) = observer {
+            let mut args = [promise, parent];
+            unsafe {
+                let result = qjs::JS_Call(
+                    ctx,
+                    callback.as_raw(),
+                    qjs::JS_UNDEFINED,
+                    2,
+                    args.as_mut_ptr(),
+                );
+                qjs::JS_FreeValue(ctx, result);
+            }
+        }
+    } else if hook_type == qjs::JSPromiseHookType_JS_PROMISE_HOOK_AFTER {
+        let context = unsafe { Ctx::from_raw(std::ptr::NonNull::new(ctx).unwrap()) };
+        if let Some(reason) = context
+            .userdata::<RuntimeHook>()
+            .and_then(|s| s.job_error.take())
+        {
+            context.throw(reason);
+        }
+    }
     // A consumer may register another consumer from its callback, so no borrow is held while a
     // consumer runs.
     let mut index = 0;

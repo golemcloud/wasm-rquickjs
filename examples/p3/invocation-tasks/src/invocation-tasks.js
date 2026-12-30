@@ -26,6 +26,14 @@ export async function background(name, delayMs) {
 }
 
 export async function waitForSignal(name) {
+    if (name === 'active') {
+        const task = TaskContext.capture();
+        resumeTask = () => TaskContext.enqueue(task, () => {
+            note(`${name}:ran`);
+            resolveSignal('callback');
+            TaskContext.close(task);
+        });
+    }
     note(`${name}:waiting`);
     const sender = await signal;
     note(`${name}:continued-from-${sender}`);
@@ -37,6 +45,40 @@ export async function waitForSignal(name) {
 export async function park(name) {
     const task = TaskContext.capture();
     if (!TaskContext.isCurrent(task)) throw new Error('capture lost the current task');
+    if (name === 'species' || name === 'nested' || name === 'await') {
+        TaskContext.close(task);
+        const done = sender => note(`${name}:continued-from-${sender}`);
+        const wait = async () => done(await signal);
+        if (name === 'await') {
+            void wait();
+        } else {
+            const marker = {};
+            signal.constructor = { [Symbol.species]: function Species(executor) {
+                if (name === 'nested') {
+                    delete signal.constructor;
+                    void wait();
+                    throw marker;
+                }
+                const reason = Object.freeze(new Error('resolver failed'));
+                process.once('unhandledRejection', () => note(`${name}:unexpected-rejection`));
+                executor(() => {
+                    note(`${name}:resolve`);
+                    queueMicrotask(() => note(`${name}:next-job`));
+                    throw reason;
+                }, () => note(`${name}:unexpected-reject`));
+                return marker;
+            } };
+            try {
+                const result = signal.then(done);
+                if (result !== marker || name === 'nested') throw new Error('wrong species result');
+            } catch (error) {
+                if (error !== marker || name !== 'nested') throw error;
+            } finally {
+                delete signal.constructor;
+            }
+        }
+        return name;
+    }
     if (name === 'throwing-scheduler') {
         process.once('uncaughtException', error => note(`${name}:error:${error.message}`));
         resumeTask = () => {
@@ -74,6 +116,22 @@ export async function park(name) {
 }
 
 export async function discardReaction(name) {
+    if (name === 'incidental') {
+        const marker = {};
+        signal.constructor = { [Symbol.species]: function Species() {
+            globalThis.incidental = new Promise(() => {});
+            throw marker;
+        } };
+        try {
+            signal.then(() => note('unexpected'));
+            throw new Error('expected species error');
+        } catch (error) {
+            if (error !== marker) throw error;
+        } finally {
+            delete signal.constructor;
+        }
+        return name;
+    }
     if (name === 'finalizer') {
         const target = { probe: globalThis.__wasm_rquickjs_new_gc_probe() };
         target.self = target;
@@ -92,6 +150,11 @@ export function resumeFramework() {
 }
 
 export async function sendSignal(name, delayMs) {
+    if (name === 'enqueue') {
+        resumeTask();
+        note(`${name}:queued`);
+        return await signal;
+    }
     await effect(`${name}:effect`, delayMs);
     note(`${name}:send`);
     resolveSignal(name);
