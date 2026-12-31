@@ -14,6 +14,7 @@ async fn compiled_process_backend() -> CompiledTest {
         &[JsModuleSpec {
             name: "wasm-rquickjs-runtime-init".to_string(),
             mode: EmbeddingMode::EmbedFile(path.join("src/runtime-init.js")),
+            lazy: false,
         }],
     )
     .await

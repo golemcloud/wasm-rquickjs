@@ -4,6 +4,8 @@ use wasm_rquickjs::{OptimizeOptions, optimize_component, optimize_component_with
 
 #[path = "optimize/diagnostics.rs"]
 mod diagnostics_tests;
+#[path = "optimize/lazy_modules.rs"]
+mod lazy_modules_tests;
 mod p3_build;
 #[path = "optimize/preinit.rs"]
 mod preinit_tests;
@@ -357,6 +359,7 @@ fn build_preinit_template(
         &[wasm_rquickjs::JsModuleSpec {
             name: "module".into(),
             mode: wasm_rquickjs::EmbeddingMode::BinarySlot,
+            lazy: false,
         }],
     )
 }

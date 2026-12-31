@@ -85,6 +85,7 @@ fn build_example(name: &str) -> Utf8PathBuf {
         &[JsModuleSpec {
             name: name.to_string(),
             mode: EmbeddingMode::EmbedFile(example_path.join("src").join(format!("{name}.js"))),
+            lazy: false,
         }],
         &wrapper_crate_root,
         None,

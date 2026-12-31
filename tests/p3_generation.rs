@@ -332,6 +332,7 @@ fn generate_p3(root: &Utf8Path) -> anyhow::Result<()> {
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::EmbedFile(root.join("src").join("module.js")),
+            lazy: false,
         }],
         &root.join("out"),
         None,
@@ -690,10 +691,12 @@ fn p3_composition_modules_load_through_get_script() -> anyhow::Result<()> {
             JsModuleSpec {
                 name: "module".to_string(),
                 mode: EmbeddingMode::EmbedFile(additional.join("src").join("module.js")),
+                lazy: false,
             },
             JsModuleSpec {
                 name: "user-lib".to_string(),
                 mode: EmbeddingMode::Composition,
+                lazy: false,
             },
         ],
         &additional.join("out"),
@@ -714,6 +717,7 @@ fn p3_composition_modules_load_through_get_script() -> anyhow::Result<()> {
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::Composition,
+            lazy: false,
         }],
         &primary.join("out"),
         None,
@@ -1336,6 +1340,7 @@ fn p3_feature_activates_an_optional_wit_bindgen_p3_override() -> anyhow::Result<
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::EmbedFile(temp.path().join("src").join("module.js")),
+            lazy: false,
         }],
         &temp.path().join("out"),
         None,
@@ -1404,6 +1409,7 @@ fn drain_before_return_selects_exported_interfaces_by_unversioned_or_versioned_n
             &[JsModuleSpec {
                 name: "module".to_string(),
                 mode: EmbeddingMode::EmbedFile(temp.path().join("src").join("module.js")),
+                lazy: false,
             }],
             &output,
             None,
@@ -4084,6 +4090,7 @@ fn p3_javascript_imports_a_native_module_from_a_dependency() -> anyhow::Result<(
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::EmbedFile(temp.path().join("src").join("module.js")),
+            lazy: false,
         }],
         &temp.path().join("out"),
         None,

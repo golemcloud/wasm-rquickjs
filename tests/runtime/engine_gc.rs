@@ -21,6 +21,7 @@ async fn compiled_engine_gc() -> CompiledTest {
         &[JsModuleSpec {
             name: "engine-extra".to_string(),
             mode: EmbeddingMode::EmbedFile(path.join("src/engine-extra.js")),
+            lazy: false,
         }],
     )
     .await

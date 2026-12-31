@@ -203,6 +203,11 @@ support the Component Model async ABI.
 - `--js-modules name=@composition` modules are loaded at runtime through a synchronous
   `get-script: func() -> string` import that generation adds to the component's world. Compose
   a provider of it into the component before running or pre-initializing it.
+- Initialization imports every additional `--js-modules` entry after the primary module.
+  `--js-modules name=@lazy:from` only registers it, where `from` is a path, `@slot` or
+  `@composition`. The module evaluates once, on its first `import()` or when a module that
+  imports it statically evaluates. The primary module and `wasm-rquickjs-runtime-init` cannot
+  be lazy.
 - The JavaScript event loop is driven by the Component Model async executor instead of Preview 2
   `wasi:io/poll` pollables; there is no `wstd` dependency, and `wasip2` is used only for the
   residual synchronous interfaces described above.
@@ -258,10 +263,26 @@ instance fail instead of seeing partially initialized modules.
 Runtime arguments and environment variables are restored before the first export runs; modules
 must not capture their values or immutable aliases during top-level initialization.
 
+<a id="lazy-modules"></a>
+**Lazy modules:** `inject-js` and `optimize` can add any number of modules to a template
+generated with `@slot`, such as the chunks of a code-split bundle:
+
+```sh
+wasm-rquickjs inject-js --input template.wasm --output app.wasm --js main.js \
+  --lazy-js chunk:settings.js=dist/settings.js
+```
+
+The slot sources and other lazy modules import them by name, as in
+`await import('chunk:settings.js')`. Each evaluates once, on its first import, and never during
+initialization unless module-level code imports it. An error it throws rejects that import.
+Names must start with `chunk:`, which no other module name can use.
+
 **Source input without changing the template:** templates generated with `@slot`
 also export `wizer-initialize-with-source: async func(sources: list<string>)`.
 Pass one source per binary slot, in the same order as `inject-js`, including slots
 for modules imported only later. Embedded modules do not consume source entries.
+The initializer's second parameter, `lazy-modules: list<tuple<string, string>>`, holds names and
+sources of [lazy modules](#lazy-modules).
 
 ```sh
 wasm-rquickjs optimize --input template.wasm --output app.wasm --js bundle.js

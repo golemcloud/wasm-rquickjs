@@ -19,6 +19,7 @@ async fn compiled_module_name_collisions() -> CompiledTest {
     let additional_modules = [JsModuleSpec {
         name: "crypto".to_string(),
         mode: EmbeddingMode::EmbedFile(path.join("src/application-crypto.js")),
+        lazy: false,
     }];
     CompiledTest::new_with_features_and_additional_modules(
         path,

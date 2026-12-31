@@ -390,10 +390,12 @@ fn build_component(temp: &Utf8TempDir) -> anyhow::Result<Utf8PathBuf> {
                 mode: EmbeddingMode::EmbedFile(
                     example_dir.join("src").join("custom-invocation-context.js"),
                 ),
+                lazy: false,
             },
             JsModuleSpec {
                 name: "middleware".to_string(),
                 mode: EmbeddingMode::EmbedFile(example_dir.join("src").join("middleware.js")),
+                lazy: false,
             },
         ],
         &out,

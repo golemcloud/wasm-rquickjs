@@ -289,8 +289,9 @@ impl JsState {
                     )
                 });
 
-            for (name, _) in crate::JS_ADDITIONAL_MODULES.iter() {
-                if crate::internal::module_loading::is_reserved_embedded_module_name(name) {
+            for (name, _, lazy) in crate::JS_ADDITIONAL_MODULES.iter() {
+                if *lazy || crate::internal::module_loading::is_reserved_embedded_module_name(name)
+                {
                     continue;
                 }
                 let import = Module::import(&ctx, name.to_string())

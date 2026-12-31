@@ -934,7 +934,7 @@ pub(crate) async fn initialize_builtin_wiring(ctx: &AsyncContext) -> Result<(), 
     // in fresh execution jobs. Registration must be lazy: Wizer evaluates it.
     if crate::JS_ADDITIONAL_MODULES
         .iter()
-        .any(|(name, _)| *name == "wasm-rquickjs-runtime-init")
+        .any(|(name, ..)| *name == "wasm-rquickjs-runtime-init")
     {
         rquickjs::AsyncContext::async_with(ctx, async |ctx| {
             Module::import(&ctx, "wasm-rquickjs-runtime-init")

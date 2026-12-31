@@ -61,7 +61,10 @@ mod types;
 mod typescript;
 mod wit;
 
-pub use inject::{SLOT_END_MAGIC, SLOT_MAGIC, create_marker_file, inject_js_into_component};
+pub use inject::{
+    LazyModule, SLOT_END_MAGIC, SLOT_MAGIC, create_marker_file, inject_js_into_component,
+    inject_js_with_lazy_modules,
+};
 #[cfg(feature = "optimize")]
 pub use optimize::{
     CompilationCacheStats, OptimizeOptions, OptimizeResult, optimize_component,
@@ -127,6 +130,9 @@ impl EmbeddingMode {
 pub struct JsModuleSpec {
     pub name: String,
     pub mode: EmbeddingMode,
+    /// Registers an additional module without importing it during initialization. It evaluates on
+    /// its first `import()`, or when a module that imports it statically evaluates.
+    pub lazy: bool,
 }
 
 impl JsModuleSpec {
@@ -174,8 +180,9 @@ pub struct WrapperCrateOptions {
 /// optionally a `deps` subdirectory with an arbitrary number of dependencies).
 ///
 /// The `js_modules` parameter must point to at least one JavaScript module that implements the WIT package,
-/// and optionally additional modules that get imported during the initialization of the component. It is
-/// always the first in the list that is considered the one containing the implementation of the WIT exports.
+/// and optionally additional modules that get imported during the initialization of the component,
+/// unless they are [`lazy`](JsModuleSpec::lazy). It is always the first in the list that is considered
+/// the one containing the implementation of the WIT exports.
 ///
 /// The `output` parameter is the root directory where the generated Rust crate's source code and
 /// Cargo manifest is placed.
@@ -797,6 +804,9 @@ fn copy_dir_if_changed(src: &std::path::Path, dst: &std::path::Path) -> std::io:
     Ok(())
 }
 
+/// The marker file for the modules that injection adds to a compiled template.
+pub(crate) const LAZY_MODULES_SLOT_FILE: &str = "__wasm_rquickjs_lazy_modules.slot";
+
 /// Copies the JS module files to `<output>/src/<name>.js` or generates slot files.
 fn copy_js_modules(js_modules: &[JsModuleSpec], output: &Utf8Path) -> anyhow::Result<()> {
     let mut slot_index: u32 = 0;
@@ -821,6 +831,13 @@ fn copy_js_modules(js_modules: &[JsModuleSpec], output: &Utf8Path) -> anyhow::Re
             EmbeddingMode::Composition => {}
         }
     }
+    if slot_index > 0 {
+        write_if_changed(
+            output.join("src").join(LAZY_MODULES_SLOT_FILE),
+            inject::create_marker_file(inject::LAZY_MODULES_INDEX),
+        )
+        .context("Failed to create the marker file for lazy modules")?;
+    }
     Ok(())
 }
 
@@ -831,12 +848,17 @@ fn uses_composition(js_module_spec: &[JsModuleSpec]) -> bool {
         .any(|m| matches!(m.mode, EmbeddingMode::Composition))
 }
 
+/// The additional module that the skeleton's `runtime_services` imports before the entry module.
+const RUNTIME_INIT_MODULE: &str = "wasm-rquickjs-runtime-init";
+
 fn validate_js_module_names(js_modules: &[JsModuleSpec]) -> anyhow::Result<()> {
     for (index, module) in js_modules.iter().enumerate() {
         let reserved_namespace = if module.name.starts_with("node:") {
             Some("node:")
         } else if module.name.starts_with("__wasm_rquickjs_builtin/") {
             Some("__wasm_rquickjs_builtin/")
+        } else if module.name.starts_with(inject::LAZY_MODULE_SCHEME) {
+            Some(inject::LAZY_MODULE_SCHEME)
         } else {
             None
         };
@@ -847,6 +869,20 @@ fn validate_js_module_names(js_modules: &[JsModuleSpec]) -> anyhow::Result<()> {
                 "{position} JavaScript module name `{}` uses reserved runtime namespace `{reserved_namespace}`",
                 module.name
             );
+        }
+
+        if module.lazy {
+            if index == 0 {
+                anyhow::bail!(
+                    "primary JavaScript module `{}` cannot be lazy: it implements the exports",
+                    module.name
+                );
+            }
+            if module.name == RUNTIME_INIT_MODULE {
+                anyhow::bail!(
+                    "JavaScript module `{RUNTIME_INIT_MODULE}` cannot be lazy: the runtime imports it during initialization"
+                );
+            }
         }
     }
 
@@ -864,7 +900,10 @@ fn validate_native_modules(
         if module.name.is_empty() {
             anyhow::bail!("native module name must not be empty");
         }
-        if module.name.starts_with("node:") || module.name.starts_with("__wasm_rquickjs_builtin/") {
+        if module.name.starts_with("node:")
+            || module.name.starts_with("__wasm_rquickjs_builtin/")
+            || module.name.starts_with(inject::LAZY_MODULE_SCHEME)
+        {
             anyhow::bail!(
                 "native module name `{}` uses a reserved runtime namespace",
                 module.name
@@ -928,6 +967,7 @@ mod tests {
             &[JsModuleSpec {
                 name: "module".to_string(),
                 mode: EmbeddingMode::EmbedFile(root.join("module.js")),
+                lazy: false,
             }],
             &root.join("out"),
             None,
@@ -940,6 +980,7 @@ mod tests {
         JsModuleSpec {
             name: name.to_string(),
             mode: EmbeddingMode::Composition,
+            lazy: false,
         }
     }
 
@@ -979,6 +1020,39 @@ mod tests {
             error.to_string(),
             "additional JavaScript module name `__wasm_rquickjs_builtin/internal/test` uses reserved runtime namespace `__wasm_rquickjs_builtin/`"
         );
+        assert!(!output.path().join("out").exists());
+    }
+
+    #[test]
+    fn rejects_lazy_modules_that_initialization_needs() {
+        let output = Utf8TempDir::new().unwrap();
+        let lazy = |name| JsModuleSpec {
+            lazy: true,
+            ..module(name)
+        };
+        for (modules, expected) in [
+            (
+                vec![lazy("main")],
+                "primary JavaScript module `main` cannot be lazy: it implements the exports",
+            ),
+            (
+                vec![module("main"), lazy("wasm-rquickjs-runtime-init")],
+                "JavaScript module `wasm-rquickjs-runtime-init` cannot be lazy: the runtime imports it during initialization",
+            ),
+            (
+                vec![module("main"), lazy("node:fs")],
+                "additional JavaScript module name `node:fs` uses reserved runtime namespace `node:`",
+            ),
+        ] {
+            let error = generate_wrapper_crate(
+                Utf8Path::new("unused-wit"),
+                &modules,
+                &output.path().join("out"),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
         assert!(!output.path().join("out").exists());
     }
 

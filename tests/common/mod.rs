@@ -4437,6 +4437,7 @@ impl CompiledTest {
         let mut modules = vec![JsModuleSpec {
             name: name.to_string(),
             mode: EmbeddingMode::EmbedFile(path.join("src").join(format!("{name}.js"))),
+            lazy: false,
         }];
         modules.extend_from_slice(additional_modules);
         modules

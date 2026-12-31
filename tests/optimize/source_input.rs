@@ -19,18 +19,22 @@ fn initializer_sources_reuse_compilation_without_reusing_guest_state() -> anyhow
             JsModuleSpec {
                 name: "module".into(),
                 mode: EmbeddingMode::BinarySlot,
+                lazy: false,
             },
             JsModuleSpec {
                 name: "embedded".into(),
                 mode: EmbeddingMode::EmbedFile(embedded),
+                lazy: false,
             },
             JsModuleSpec {
                 name: "dependency".into(),
                 mode: EmbeddingMode::BinarySlot,
+                lazy: false,
             },
             JsModuleSpec {
                 name: "late".into(),
                 mode: EmbeddingMode::BinarySlot,
+                lazy: false,
             },
         ],
     )?;
