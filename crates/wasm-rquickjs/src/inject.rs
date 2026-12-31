@@ -173,8 +173,8 @@ pub fn inject_js_into_bytes(
     }
 
     // Verify all expected markers were found
-    for i in expected_markers.iter().copied() {
-        if !rewriter.markers_found.contains(&i) {
+    for i in &expected_markers {
+        if !rewriter.markers_found.contains(i) {
             return Err(anyhow!(
                 "JS injection marker with MODULE_INDEX={i} not found in the WASM component. \
                  Expected {expected} markers but only found: {found:?}",
