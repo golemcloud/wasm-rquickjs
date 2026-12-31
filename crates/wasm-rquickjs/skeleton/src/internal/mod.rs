@@ -13,6 +13,7 @@ pub(crate) mod module_loading;
 pub(crate) mod preinit;
 pub(crate) mod promise_hook;
 pub(crate) mod runtime_services;
+mod source_positions;
 #[cfg(feature = "typescript-runtime")]
 pub(crate) mod typescript;
 mod zero_on_free;
@@ -23,6 +24,7 @@ pub use invocation::{invocation, invocation_draining_before_return, spawn_local,
 pub(crate) use module_loading::{
     mark_node_package_deprecation_warning_seen, node_package_deprecation_warning_seen,
 };
+pub use preinit::check_import;
 pub use runtime_services::variant_case_tag;
 
 /// Capability declaration for templates whose restore paths refresh entropy

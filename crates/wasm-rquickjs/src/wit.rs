@@ -9,6 +9,29 @@ pub(crate) const WIZER_SOURCE_INITIALIZER: &str = "wizer-initialize-with-source"
 /// The world-level import that supplies `@composition` JavaScript modules.
 pub(crate) const GET_SCRIPT_IMPORT: &str = "get-script";
 
+/// The WASI interfaces that the optimizer provides during pre-initialization. Only list the specific
+/// interfaces that `wasmtime-wasi`, `wasmtime-wasi-http` and its `wasi:logging` stub register, not
+/// all of `wasi:*` (`wasi:blobstore` and `wasi:keyvalue` are not provided).
+const PROVIDED_IMPORT_PREFIXES: &[&str] = &[
+    "wasi:io/",
+    "wasi:clocks/",
+    "wasi:filesystem/",
+    "wasi:random/",
+    "wasi:cli/",
+    "wasi:sockets/",
+    "wasi:http/",
+    "wasi:logging/",
+];
+
+/// Whether the optimizer provides the import during pre-initialization, or denies it with its own
+/// I/O policy. A call to any other import fails pre-initialization: the generated JavaScript binding
+/// reports it with the JavaScript stack, and the optimizer's stub traps calls from other code.
+pub(crate) fn is_provided_import(import: &str) -> bool {
+    PROVIDED_IMPORT_PREFIXES
+        .iter()
+        .any(|prefix| import.starts_with(prefix))
+}
+
 /// Adds the `get-script` import through which `@composition` JavaScript modules are loaded. It is
 /// synchronous, so module loading needs no JavaScript promise or nested `block_on`.
 pub fn add_get_script_import(wit_root: &Utf8Path, world: Option<&str>) -> anyhow::Result<()> {

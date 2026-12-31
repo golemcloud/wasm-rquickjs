@@ -120,6 +120,22 @@ pub fn collect_imported_interfaces<'a>(
     Ok((global, interfaces))
 }
 
+/// The statement that reports a call to an import that is not available during pre-initialization.
+/// It needs the bridge's `ctx`. `None` when the optimizer provides the interface.
+fn preinit_guard(import: &ImportedInterface<'_>, function: &Function) -> Option<TokenStream> {
+    let name = if import.interface.is_some() {
+        format!(
+            "{}#{}",
+            import.fully_qualified_interface_name(),
+            function.name
+        )
+    } else {
+        function.name.clone()
+    };
+    (!crate::wit::is_provided_import(&name))
+        .then(|| quote! { crate::internal::check_import(&ctx, #name); })
+}
+
 /// The three token fragments that wire one imported function into the generated rquickjs
 /// native module: its `decl.declare(...)`, its `exports.export(...)`, and the bridge function
 /// item itself.
@@ -163,6 +179,7 @@ fn build_freestanding_import_bridge(
         rust_function_ident.clone(),
         import.name_and_interface(),
     );
+    let guard = preinit_guard(import, function);
 
     // A `future<T>` / `stream<T>` return value is special-cased: the wit-bindgen import returns a
     // component reader, which the bridge lifts into a JS `Promise` / async-iterable and returns as
@@ -196,10 +213,10 @@ fn build_freestanding_import_bridge(
         let bridge_fn = build_deferred_import_bridge(
             context,
             &rust_fn,
+            import,
             name,
             function,
             &rust_function_ident,
-            &bindgen_path,
             async_return.as_ref(),
         )?;
         return Ok(FreestandingImportBridge {
@@ -216,7 +233,7 @@ fn build_freestanding_import_bridge(
     // forces a shared `'js` lifetime on the bridge function.
     let mut param_list: Vec<TokenStream> = Vec::new();
     let mut param_refs: Vec<TokenStream> = Vec::new();
-    let mut needs_ctx = false;
+    let mut needs_ctx = guard.is_some();
     for ((param, export_parameter), import_parameter) in function
         .params
         .iter()
@@ -280,11 +297,12 @@ fn build_freestanding_import_bridge(
     let body = |body: TokenStream| {
         if is_async {
             quote! {
+                #guard
                 let __import_ctx = ctx.clone();
                 crate::internal::import_abort::abortable_import(&__import_ctx, async move { #body })
             }
         } else {
-            body
+            quote! { #guard #body }
         }
     };
 
@@ -391,12 +409,18 @@ fn build_freestanding_import_bridge(
 fn build_deferred_import_bridge(
     context: &GeneratorContext<'_>,
     rust_fn: &RustWitFunction,
+    import: &ImportedInterface<'_>,
     name: &str,
     function: &Function,
     rust_function_ident: &Ident,
-    bindgen_path: &TokenStream,
     async_return: Option<&crate::async_values::AsyncValue>,
 ) -> anyhow::Result<TokenStream> {
+    let bindgen_path = ident_in_imported_interface_or_global(
+        context,
+        rust_function_ident.clone(),
+        import.name_and_interface(),
+    );
+    let guard = preinit_guard(import, function);
     // The JS-facing bridge parameter list.
     let mut param_list: Vec<TokenStream> = Vec::new();
     // `let` bindings evaluated in the synchronous bridge body (while a `Ctx` is available), before
@@ -516,6 +540,7 @@ fn build_deferred_import_bridge(
     Ok(quote! {
         #[rquickjs::function]
         fn #rust_function_ident<'js>(ctx: rquickjs::Ctx<'js>, #(#param_list),*) -> rquickjs::Result<rquickjs::Promise<'js>> {
+            #guard
             let (__promise, __resolve, __reject) = rquickjs::Promise::new(&ctx)?;
             // The current import signal. An already aborted signal rejects before any parameter
             // is lowered, so no import starts and no JS source is read.
@@ -848,9 +873,12 @@ fn generate_import_module(
 
             let param_list: Vec<TokenStream> = to_wrapped_func_arg_list(&parameters);
             let param_refs: Vec<TokenStream> = to_unwrapped_param_refs(&parameters);
+            let guard = preinit_guard(import, constructor_function);
+            let ctx_param = guard.as_ref().map(|_| quote! { ctx: rquickjs::Ctx<'_>, });
             quote! {
                 #[qjs(constructor)]
-                pub fn new(#(#param_list),*) -> Self {
+                pub fn new(#ctx_param #(#param_list),*) -> Self {
+                  #guard
                   Self {
                     inner: Some(std::rc::Rc::new(#bindgen_path::new(#(#param_refs),*))),
                   }
@@ -948,8 +976,18 @@ fn generate_import_module(
                     value
                 }
             };
+            // Only `Static` and `AsyncStatic` need the guard: a method needs an instance, and only
+            // a guarded import returns one.
+            let guard = matches!(
+                &function.kind,
+                FunctionKind::Static(_) | FunctionKind::AsyncStatic(_)
+            )
+            .then(|| preinit_guard(import, function))
+            .flatten();
             let ctx_param = if is_async {
                 quote! { ctx: rquickjs::Ctx<'js>, }
+            } else if guard.is_some() {
+                quote! { ctx: rquickjs::Ctx<'_>, }
             } else {
                 quote! {}
             };
@@ -1047,7 +1085,7 @@ fn generate_import_module(
 
                         let ret = returns_result(quote! { #wrapped_result });
                         let body = body(
-                            quote! {},
+                            quote! { #guard },
                             quote! {
                                 let result: #original_result = #bindgen_path::#rust_method_name_ident(#(#param_refs),*) #maybe_await;
                                 match result {
@@ -1070,7 +1108,7 @@ fn generate_import_module(
                         let ret = returns_plain(quote! { #wrapped_result });
                         let value = plain_body(wrap_result);
                         let body = body(
-                            quote! {},
+                            quote! { #guard },
                             quote! {
                                 let result: #original_result = #bindgen_path::#rust_method_name_ident(#(#param_refs),*) #maybe_await;
                                 #value

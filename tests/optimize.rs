@@ -4,6 +4,8 @@ use wasm_rquickjs::{OptimizeOptions, optimize_component, optimize_component_with
 
 #[path = "optimize/diagnostics.rs"]
 mod diagnostics_tests;
+#[path = "optimize/import_guard.rs"]
+mod import_guard_tests;
 mod p3_build;
 #[path = "optimize/preinit.rs"]
 mod preinit_tests;
@@ -234,6 +236,12 @@ async fn run_probe_inner(
     // Unknown-import stubs are synchronous; P3 HTTP imports require the real
     // async signatures even though this probe never performs HTTP requests.
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
+    // Imported only by the guest of the import guard tests.
+    linker
+        .instance("golem:settings/host@2.0.0")?
+        .func_wrap("get", |_, (key,): (String,)| {
+            Ok((format!("host value of {key}"),))
+        })?;
     // The probe does not provide a WebSocket service: every call must trap.
     // Register its complete imported ABI so a pure import also links on P3,
     // whose receive methods are async (the generic trap helper is sync-only).
@@ -354,6 +362,7 @@ fn build_preinit_template(
         target,
         tier,
         "preinit-probe",
+        "",
         &[wasm_rquickjs::JsModuleSpec {
             name: "module".into(),
             mode: wasm_rquickjs::EmbeddingMode::BinarySlot,
@@ -366,6 +375,7 @@ fn build_preinit_template_with_modules(
     target: wasm_rquickjs::GenerationTarget,
     tier: &str,
     world: &str,
+    imports: &str,
     modules: &[wasm_rquickjs::JsModuleSpec],
 ) -> anyhow::Result<camino::Utf8PathBuf> {
     use std::process::Command;
@@ -379,7 +389,7 @@ fn build_preinit_template_with_modules(
     std::fs::write(
         root.join("wit/world.wit"),
         format!(
-            "package test:preinit; world {world} {{ export run: {async_keyword}func() -> string; export ready: {async_keyword}func() -> string; }}"
+            "package test:preinit; world {world} {{ {imports} export run: {async_keyword}func() -> string; export ready: {async_keyword}func() -> string; }}"
         ),
     )?;
     wasm_rquickjs::generate_wrapper_crate_with_target(

@@ -1,6 +1,6 @@
 //! Bounded host diagnostics. Inspecting a thrown value must not execute it.
 
-use rquickjs::function::This;
+use rquickjs::function::{Constructor, This};
 use rquickjs::{CaughtError, Ctx, Function, JsLifetime, Object, Value, qjs};
 use std::cell::RefCell;
 use std::ffi::CStr;
@@ -18,6 +18,7 @@ struct DiagnosticIntrinsics<'js> {
     ordinary_class: qjs::JSClassID,
     array_class: qjs::JSClassID,
     error_prototype: Object<'js>,
+    error_constructor: Constructor<'js>,
     native_stack: Function<'js>,
     host_stack: RefCell<Option<Function<'js>>>,
 }
@@ -29,11 +30,13 @@ pub(crate) fn initialize(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     let array = rquickjs::Array::new(ctx.clone())?;
     let array_class = unsafe { qjs::JS_GetClassID(array.as_raw()) };
     let error_prototype = ctx.eval("Error.prototype")?;
+    let error_constructor = ctx.eval("Error")?;
     let native_stack = ctx.eval("Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get")?;
     ctx.store_userdata(DiagnosticIntrinsics {
         ordinary_class,
         array_class,
         error_prototype,
+        error_constructor,
         native_stack,
         host_stack: RefCell::new(None),
     })
@@ -325,8 +328,8 @@ fn error_header(value: &Value<'_>) -> Option<String> {
     })
 }
 
-fn native_error(value: &Value<'_>) -> Option<String> {
-    let header = error_header(value)?;
+/// The non-empty stack text of an error, and whether it is a prepared stack with its own header.
+fn error_stack(value: &Value<'_>) -> Option<(String, bool)> {
     // Clone and release userdata/RefCell guards before any engine call.
     let stack_readers = value
         .ctx()
@@ -337,38 +340,55 @@ fn native_error(value: &Value<'_>) -> Option<String> {
                 intrinsics.native_stack.clone(),
             )
         });
-    let stack = stack_readers.and_then(|(host, native)| {
-        host.and_then(|reader| {
-            let result = reader.call::<_, Value>((value,)).ok();
-            // Never carry a reader failure into the pristine native fallback.
-            if value.ctx().has_exception() {
-                drop(value.ctx().catch());
-            }
-            let result = result?;
-            // The captured private reader returns its own two-element array;
-            // both elements are own data properties, inaccessible to user code.
-            let tuple = result.as_array()?;
-            let text = tuple.get::<Value>(0).ok()?;
-            let prepared = tuple.get::<bool>(1).ok()?;
-            Some((bounded_string(&text, MAX_STACK_LENGTH)?, prepared))
-        })
-        .or_else(|| {
-            if value.ctx().has_exception() {
-                drop(value.ctx().catch());
-            }
-            // This pristine QuickJS getter reads only native [[ErrorData]],
-            // including VM Errors without the main realm's private state.
-            if !value.is_error() {
-                return None;
-            }
-            native
-                .call::<_, Value>((This(value.clone()),))
-                .ok()
-                .and_then(|stack| bounded_string(&stack, MAX_STACK_LENGTH))
-                .map(|stack| (stack, false))
-        })
-    });
-    Some(match stack.filter(|(stack, _)| !stack.is_empty()) {
+    let (host, native) = stack_readers?;
+    host.and_then(|reader| {
+        let result = reader.call::<_, Value>((value,)).ok();
+        // Never carry a reader failure into the pristine native fallback.
+        if value.ctx().has_exception() {
+            drop(value.ctx().catch());
+        }
+        let result = result?;
+        // The captured private reader returns its own two-element array;
+        // both elements are own data properties, inaccessible to user code.
+        let tuple = result.as_array()?;
+        let text = tuple.get::<Value>(0).ok()?;
+        let prepared = tuple.get::<bool>(1).ok()?;
+        Some((bounded_string(&text, MAX_STACK_LENGTH)?, prepared))
+    })
+    .or_else(|| {
+        if value.ctx().has_exception() {
+            drop(value.ctx().catch());
+        }
+        // This pristine QuickJS getter reads only native [[ErrorData]],
+        // including VM Errors without the main realm's private state.
+        if !value.is_error() {
+            return None;
+        }
+        native
+            .call::<_, Value>((This(value.clone()),))
+            .ok()
+            .and_then(|stack| bounded_string(&stack, MAX_STACK_LENGTH))
+            .map(|stack| (stack, false))
+    })
+    .filter(|(stack, _)| !stack.is_empty())
+}
+
+/// The JavaScript stack of the current native call, without the native function itself.
+pub(crate) fn caller_stack(ctx: &Ctx<'_>) -> Option<String> {
+    let constructor = ctx
+        .userdata::<DiagnosticIntrinsics>()?
+        .error_constructor
+        .clone();
+    let error = constructor.construct::<_, Value>(());
+    if ctx.has_exception() {
+        drop(ctx.catch());
+    }
+    error_stack(&error.ok()?).map(|(stack, _)| stack.trim_end().to_owned())
+}
+
+fn native_error(value: &Value<'_>) -> Option<String> {
+    let header = error_header(value)?;
+    Some(match error_stack(value) {
         Some((stack, true)) => format!("JavaScript error: {header}\nStack:\n{stack}"),
         Some((stack, false)) => format!("JavaScript error: {header}\nStack:\n{header}\n{stack}"),
         None => format!(

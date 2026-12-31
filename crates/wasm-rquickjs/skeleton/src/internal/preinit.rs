@@ -1,6 +1,8 @@
 //! Component-wide initialization policy, shared by the main runtime, VM contexts
 //! and the execution-job creation boundary.
 
+use super::source_positions;
+use rquickjs::Ctx;
 use std::fmt::{Display, Write};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -36,16 +38,16 @@ pub(crate) fn begin() {
     }
     VIOLATED.store(false, Ordering::Relaxed);
     FIRST_VIOLATION.lock().unwrap().take();
+    source_positions::clear();
     // The optimizer forwards guest stderr to the build output. A failed
     // initialization panics with the JavaScript diagnostic; print only that
     // message, without the runtime's thread name, source location and
     // backtrace note.
     std::panic::set_hook(Box::new(|info| {
-        let mut stderr = std::io::stderr();
-        let _ = match info.payload_as_str() {
-            Some(message) => std::io::Write::write_fmt(&mut stderr, format_args!("{message}\n")),
-            None => std::io::Write::write_fmt(&mut stderr, format_args!("{info}\n")),
-        };
+        let message = info
+            .payload_as_str()
+            .map_or_else(|| info.to_string(), str::to_owned);
+        report(&message);
     }));
 }
 
@@ -60,6 +62,7 @@ pub(crate) fn complete() {
     );
     // Restore the default hook so the snapshot and restored agents keep it.
     drop(std::panic::take_hook());
+    source_positions::clear();
     ACTIVE.store(false, Ordering::Relaxed);
 }
 
@@ -68,15 +71,13 @@ pub(crate) fn is_active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// `error` is a bounded diagnostic of `error_formatting`.
 #[cold]
 pub(crate) fn uncaught_error(error: &str) -> ! {
     if !VIOLATED.swap(true, Ordering::Relaxed) {
-        let mut bounded = DiagnosticTarget::default();
-        let _ = write!(&mut bounded, "{error}");
         *FIRST_VIOLATION.lock().unwrap() = Some(format!(
             "WRQJS_PREINITIALIZATION_ERROR: uncaught JavaScript error during Wizer \
-             pre-initialization: {}",
-            bounded.text
+             pre-initialization: {error}"
         ));
     }
     trap()
@@ -121,6 +122,31 @@ fn reject(operation: &'static str, target: impl Display) -> ! {
     trap()
 }
 
+/// The bindings of host functions that the optimizer does not provide call this first. Only the
+/// guest knows the JavaScript stack, so it reports the call instead of the host's trapping stub.
+#[inline]
+pub fn check_import(ctx: &Ctx<'_>, import: &'static str) {
+    if is_active() {
+        reject_import(ctx, import);
+    }
+}
+
+#[cold]
+fn reject_import(ctx: &Ctx<'_>, import: &str) -> ! {
+    if !VIOLATED.swap(true, Ordering::Relaxed) {
+        let diagnostic = format!(
+            "wizer pre-initialization called unknown import `{import}` — \
+             this import is not available during pre-initialization"
+        );
+        // An application's `Error.prepareStackTrace` can run here and violate the policy again.
+        *FIRST_VIOLATION.lock().unwrap() = Some(diagnostic.clone());
+        if let Some(stack) = super::error_formatting::caller_stack(ctx) {
+            *FIRST_VIOLATION.lock().unwrap() = Some(format!("{diagnostic}\nStack:\n{stack}"));
+        }
+    }
+    trap()
+}
+
 #[derive(Default)]
 struct DiagnosticTarget {
     text: String,
@@ -141,14 +167,19 @@ impl Write for DiagnosticTarget {
     }
 }
 
+fn report(diagnostic: &str) {
+    let diagnostic = source_positions::restore(diagnostic);
+    // stderr can itself fail. A formatting/output panic is catchable by
+    // rquickjs, so diagnostic emission must never prevent the Wasm trap.
+    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{diagnostic}\n"));
+}
+
 #[cold]
 fn trap() -> ! {
     // Release the native lock before output or any engine/host boundary.
     let diagnostic = FIRST_VIOLATION.lock().unwrap().clone();
     if let Some(diagnostic) = diagnostic {
-        // stderr can itself fail. A formatting/output panic is catchable by
-        // rquickjs, so diagnostic emission must never prevent the Wasm trap.
-        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{diagnostic}\n"));
+        report(&diagnostic);
     }
     // rquickjs catches Rust panics in native callbacks. A WebAssembly trap must
     // leave initialization immediately, even through JS try/catch and promises.

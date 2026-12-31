@@ -65,7 +65,7 @@ jobs:
         run: |
           curl -sSf https://wasmtime.dev/install.sh | bash -s -- --version v50.0.1
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
-      - name: Built-in loader unit tests
+      - name: Built-in loader and source position unit tests
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           CARGO_TARGET_WASM32_WASIP2_RUNNER: "wasmtime run -Wexceptions=y"
@@ -74,7 +74,7 @@ jobs:
           ln -s Cargo.toml_ "$skeleton/Cargo.toml"
           trap 'rm -f "$skeleton/Cargo.toml"' EXIT
           cargo test --locked --manifest-path "$skeleton/Cargo.toml" \
-            --target wasm32-wasip2 --lib -- builtin::loader:: builtin::sync_exports::tests
+            --target wasm32-wasip2 --lib -- builtin::loader:: builtin::sync_exports::tests source_positions::tests
 
   build:
     needs: [quick-checks]

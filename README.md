@@ -329,7 +329,12 @@ Importing these builtins, embedded/data modules and explicitly supplied module
 sources remains supported. Logging and pure computation remain available.
 A call to any other import that the optimizer does not provide, such as a Golem
 host function, traps and fails the build. The error names the fully qualified
-import, for example `golem:agent/host@2.0.0#get-config-value`.
+import, for example `golem:agent/host@2.0.0#get-config-value`. The JavaScript
+bindings of these imports also print the JavaScript stack of the call. The host
+cannot read that stack, so a call from other code, such as Rust, has no stack.
+The stacks of failed initializations give lines and columns, both from 1, in the
+module source that you supplied; a column counts UTF-8 bytes. You can look these
+positions up in a source map of the bundle.
 `process.cwd()` is the logical `/` during pre-initialization and refreshes from the
 runtime environment after restoration. `wasm-rquickjs:execution` may be imported,
 but `runJavaScript()` and `startJavaScript()` are runtime-only, including for pure
