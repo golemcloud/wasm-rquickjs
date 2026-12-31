@@ -258,8 +258,11 @@ fn generate_guest_impl(
             FunctionKind::AsyncFreestanding => {
                 if name == crate::wit::WIZER_SOURCE_INITIALIZER {
                     func_impls.push(quote! {
-                        async fn wizer_initialize_with_source(sources: Vec<String>) {
-                            crate::set_initializer_sources(sources);
+                        async fn wizer_initialize_with_source(
+                            sources: Vec<String>,
+                            lazy_modules: Vec<(String, String)>,
+                        ) {
+                            crate::set_initializer_sources(sources, lazy_modules);
                             crate::internal::wizer_initialize().await;
                         }
                     });
@@ -873,27 +876,63 @@ fn generate_module_defs(js_modules: &[JsModuleSpec]) -> anyhow::Result<TokenStre
                 .iter()
                 .filter(|m| m.mode.is_binary_slot())
                 .count();
+            let lazy_modules_slot_file =
+                LitStr::new(crate::LAZY_MODULES_SLOT_FILE, Span::call_site());
             quote! {
+                static LAZY_MODULES_SLOT: &[u8] = include_bytes!(#lazy_modules_slot_file);
+                static INITIALIZER_LAZY_MODULES: std::sync::Mutex<Vec<(String, String)>> =
+                    std::sync::Mutex::new(Vec::new());
+
+                /// Names and sources of the modules added to the compiled template.
+                fn injected_lazy_modules() -> &'static [(String, String)] {
+                    static MODULES: std::sync::LazyLock<Vec<(String, String)>> =
+                        std::sync::LazyLock::new(|| {
+                            let Some(table) = read_slot_payload(LAZY_MODULES_SLOT) else {
+                                return std::mem::take(&mut *INITIALIZER_LAZY_MODULES.lock().unwrap());
+                            };
+                            let mut rest = table.as_slice();
+                            let mut next = || {
+                                let (len, tail) = rest.split_first_chunk::<4>()?;
+                                let (text, tail) = tail.split_at(u32::from_le_bytes(*len) as usize);
+                                rest = tail;
+                                Some(String::from_utf8(text.to_vec()).expect("lazy module is not valid UTF-8"))
+                            };
+                            std::iter::from_fn(|| Some((next()?, next()?))).collect()
+                        });
+                    &MODULES
+                }
+
                 // Supplied sources move into the same lazy module storage as injected sources.
                 // Unloaded modules keep their source until the runtime first requests them.
                 static INITIALIZER_SOURCES: std::sync::Mutex<Option<Vec<Option<String>>>> =
                     std::sync::Mutex::new(None);
 
-                fn set_initializer_sources(sources: Vec<String>) {
+                fn set_initializer_sources(sources: Vec<String>, lazy_modules: Vec<(String, String)>) {
                     assert_eq!(sources.len(), #slot_count, "initializer source count must match binary slots");
                     let mut pending = INITIALIZER_SOURCES.lock().unwrap();
                     assert!(pending.is_none(), "initializer sources already supplied");
                     *pending = Some(sources.into_iter().map(Some).collect());
+                    *INITIALIZER_LAZY_MODULES.lock().unwrap() = lazy_modules;
                 }
 
-                /// Reads JS source from a binary slot marker using volatile reads to prevent
+                fn read_js_from_slot_bytes(slot: &[u8]) -> String {
+                    if let Some(sources) = INITIALIZER_SOURCES.lock().unwrap().as_mut() {
+                        let index = u32::from_le_bytes(slot[16..20].try_into().unwrap()) as usize;
+                        return sources[index].take().expect("initializer source already consumed");
+                    }
+                    let payload = read_slot_payload(slot).expect("JS injection slot is empty — no JS has been injected. \
+                        Use wasm-rquickjs inject-js to inject JavaScript source into the template.");
+                    String::from_utf8(payload).expect("injected JS source is not valid UTF-8")
+                }
+
+                /// Reads the payload of a binary slot marker, using volatile reads to prevent
                 /// the optimizer from constant-folding the slot contents at compile time.
                 /// This is essential because the slot is patched post-compilation.
                 ///
                 /// The marker layout is: MAGIC(16) + MODULE_INDEX(4) + JS_OFFSET(4) + END_MAGIC(16) = 40 bytes.
                 /// JS_OFFSET is a pointer into linear memory where LEN(4) + JS(LEN) is stored.
-                /// A JS_OFFSET of 0 means no JS has been injected.
-                fn read_js_from_slot_bytes(slot: &[u8]) -> String {
+                /// A JS_OFFSET of 0 means no data has been injected, which returns `None`.
+                fn read_slot_payload(slot: &[u8]) -> Option<Vec<u8>> {
                     const MAGIC: &[u8; 16] = b"WASM_RQJS_SLOT\x01\x00";
                     const END_MAGIC: &[u8; 16] = b"WASM_RQJS_SLTND\x00";
                     assert!(slot.len() >= 40, "JS injection marker is too small");
@@ -907,15 +946,6 @@ fn generate_module_defs(js_modules: &[JsModuleSpec]) -> anyhow::Result<TokenStre
                         }
                         assert_eq!(&magic_buf, MAGIC, "invalid JS injection marker header");
 
-                        let mut index_bytes = [0u8; 4];
-                        for i in 0..4 {
-                            index_bytes[i] = core::ptr::read_volatile(slot_ptr.add(16 + i));
-                        }
-                        let index = u32::from_le_bytes(index_bytes) as usize;
-                        if let Some(sources) = INITIALIZER_SOURCES.lock().unwrap().as_mut() {
-                            return sources[index].take().expect("initializer source already consumed");
-                        }
-
                         // Read JS_OFFSET (4 bytes at offset 20).
                         let mut offset_bytes = [0u8; 4];
                         for i in 0..4 {
@@ -923,8 +953,9 @@ fn generate_module_defs(js_modules: &[JsModuleSpec]) -> anyhow::Result<TokenStre
                         }
                         let js_offset = u32::from_le_bytes(offset_bytes) as usize;
 
-                        assert!(js_offset > 0, "JS injection slot is empty — no JS has been injected. \
-                            Use wasm-rquickjs inject-js to inject JavaScript source into the template.");
+                        if js_offset == 0 {
+                            return None;
+                        }
 
                         // Validate end magic
                         let mut end_magic_buf = [0u8; 16];
@@ -947,13 +978,16 @@ fn generate_module_defs(js_modules: &[JsModuleSpec]) -> anyhow::Result<TokenStre
                         for i in 0..len {
                             payload.push(core::ptr::read_volatile(js_ptr.add(i)));
                         }
-                        String::from_utf8(payload)
-                            .expect("injected JS source is not valid UTF-8")
+                        Some(payload)
                     }
                 }
             }
         } else {
-            quote! {}
+            quote! {
+                fn injected_lazy_modules() -> &'static [(String, String)] {
+                    &[]
+                }
+            }
         };
 
         let export_module_def = match &export_module.mode {
@@ -999,18 +1033,19 @@ fn generate_module_defs(js_modules: &[JsModuleSpec]) -> anyhow::Result<TokenStre
         let mut additional_module_pairs = Vec::new();
         let mut additional_slot_defs = Vec::new();
         for module in additional_modules {
+            let lazy = module.lazy;
             match &module.mode {
                 EmbeddingMode::EmbedFile(_) => {
                     let name = LitStr::new(&module.name, Span::call_site());
                     let file_name = LitStr::new(&module.file_name(), Span::call_site());
                     additional_module_pairs.push(
-                        quote! { (#name, Box::new(|| { include_str!(#file_name).to_string() })) },
+                        quote! { (#name, Box::new(|| { include_str!(#file_name).to_string() }), #lazy) },
                     );
                 }
                 EmbeddingMode::Composition => {
                     let name = LitStr::new(&module.name, Span::call_site());
                     additional_module_pairs.push(
-                        quote! { (#name, Box::new(|| { crate::bindings::get_script().to_string() })) },
+                        quote! { (#name, Box::new(|| { crate::bindings::get_script().to_string() }), #lazy) },
                     );
                 }
                 EmbeddingMode::BinarySlot => {
@@ -1044,7 +1079,7 @@ fn generate_module_defs(js_modules: &[JsModuleSpec]) -> anyhow::Result<TokenStre
                             static #source_name: std::sync::LazyLock<String> =
                                 std::sync::LazyLock::new(#fn_name);
                             #source_name.clone()
-                        }))
+                        }), #lazy)
                     });
                 }
             }
@@ -1057,7 +1092,8 @@ fn generate_module_defs(js_modules: &[JsModuleSpec]) -> anyhow::Result<TokenStre
 
             #(#additional_slot_defs)*
 
-            static JS_ADDITIONAL_MODULES: std::sync::LazyLock<Vec<(&str, Box<dyn (Fn() -> String) + Send + Sync>)>> =
+            /// Name, source and whether initialization leaves the module unimported.
+            static JS_ADDITIONAL_MODULES: std::sync::LazyLock<Vec<(&str, Box<dyn (Fn() -> String) + Send + Sync>, bool)>> =
               std::sync::LazyLock::new(|| { vec![
                  #(#additional_module_pairs),*
               ]});

@@ -1,5 +1,6 @@
 use anyhow::{Context, anyhow};
 use camino::Utf8Path;
+use std::collections::{BTreeMap, BTreeSet};
 use wasm_encoder::reencode::{Error, Reencode, ReencodeComponent};
 
 /// Magic bytes identifying a wasm-rquickjs JS injection marker.
@@ -12,6 +13,46 @@ pub const SLOT_END_MAGIC: &[u8; 16] = b"WASM_RQJS_SLTND\x00";
 /// MODULE_INDEX identifies which JS module slot this is (0 = primary, 1+ = additional).
 /// JS_OFFSET is a pointer into linear memory. Value 0 = no JS injected.
 const MARKER_SIZE: usize = 40;
+
+/// MODULE_INDEX of the marker that every template with binary slots has for its lazy modules.
+/// Its payload is `[LEN u32 LE]` followed by `[NAME_LEN][NAME][SOURCE_LEN][SOURCE]` per module.
+pub(crate) const LAZY_MODULES_INDEX: u32 = u32::MAX;
+
+/// The scheme of lazy module names. No builtin, embedded or native module name can have it, so an
+/// injected module never replaces another one.
+pub(crate) const LAZY_MODULE_SCHEME: &str = "chunk:";
+
+/// A JavaScript module added to a compiled template that has binary slots. It evaluates on its
+/// first import, never during initialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LazyModule {
+    /// The import specifier, which starts with `chunk:`.
+    pub name: String,
+    pub source: String,
+}
+
+pub(crate) fn validate_lazy_modules(modules: &[LazyModule]) -> anyhow::Result<()> {
+    let mut names = BTreeSet::new();
+    for module in modules {
+        if module
+            .name
+            .strip_prefix(LAZY_MODULE_SCHEME)
+            .is_none_or(str::is_empty)
+        {
+            return Err(anyhow!(
+                "lazy module name `{}` must have the form `{LAZY_MODULE_SCHEME}<name>`",
+                module.name
+            ));
+        }
+        if !names.insert(module.name.as_str()) {
+            return Err(anyhow!(
+                "lazy module name `{}` is given more than once",
+                module.name
+            ));
+        }
+    }
+    Ok(())
+}
 
 const WASM_PAGE_SIZE: u32 = 65536;
 
@@ -52,10 +93,21 @@ pub fn inject_js_into_component(
     output: &Utf8Path,
     js_sources: &[&str],
 ) -> anyhow::Result<()> {
+    inject_js_with_lazy_modules(input, output, js_sources, &[])
+}
+
+/// Like [`inject_js_into_component`], and adds any number of [`LazyModule`]s, which the slot
+/// sources and each other can import by name.
+pub fn inject_js_with_lazy_modules(
+    input: &Utf8Path,
+    output: &Utf8Path,
+    js_sources: &[&str],
+    lazy_modules: &[LazyModule],
+) -> anyhow::Result<()> {
     let wasm_bytes = std::fs::read(input.as_std_path())
         .with_context(|| format!("Failed to read input component: {input}"))?;
 
-    let patched = inject_js_into_bytes(&wasm_bytes, js_sources)?;
+    let patched = inject_js_into_bytes(&wasm_bytes, js_sources, lazy_modules)?;
 
     std::fs::write(output.as_std_path(), &patched)
         .with_context(|| format!("Failed to write output component: {output}"))?;
@@ -66,24 +118,33 @@ pub fn inject_js_into_component(
 /// Injects JavaScript sources into WASM component bytes, returning the patched bytes.
 ///
 /// Each entry in `js_sources` corresponds to a marker MODULE_INDEX (0, 1, 2, ...).
-pub fn inject_js_into_bytes(wasm_bytes: &[u8], js_sources: &[&str]) -> anyhow::Result<Vec<u8>> {
+pub fn inject_js_into_bytes(
+    wasm_bytes: &[u8],
+    js_sources: &[&str],
+    lazy_modules: &[LazyModule],
+) -> anyhow::Result<Vec<u8>> {
+    validate_lazy_modules(lazy_modules)?;
     if js_sources.is_empty() {
         return Err(anyhow!("No JS sources provided for injection"));
     }
 
     // Build JS payloads: for each source, LEN(4) + JS bytes
-    let js_payloads: Vec<Vec<u8>> = js_sources
-        .iter()
-        .map(|src| {
-            let js_bytes = src.as_bytes();
-            let mut payload = Vec::with_capacity(4 + js_bytes.len());
-            payload.extend_from_slice(&(js_bytes.len() as u32).to_le_bytes());
-            payload.extend_from_slice(js_bytes);
-            payload
-        })
+    let with_length = |bytes: &[u8]| [&(bytes.len() as u32).to_le_bytes()[..], bytes].concat();
+    let mut js_payloads: BTreeMap<u32, Vec<u8>> = (0..)
+        .zip(js_sources)
+        .map(|(index, source)| (index, with_length(source.as_bytes())))
         .collect();
+    if !lazy_modules.is_empty() {
+        let table: Vec<u8> = lazy_modules
+            .iter()
+            .flat_map(|module| [&module.name, &module.source])
+            .flat_map(|text| with_length(text.as_bytes()))
+            .collect();
+        js_payloads.insert(LAZY_MODULES_INDEX, with_length(&table));
+    }
 
-    let total_payload_size: usize = js_payloads.iter().map(|p| p.len()).sum();
+    let total_payload_size: usize = js_payloads.values().map(|p| p.len()).sum();
+    let expected_markers: Vec<u32> = js_payloads.keys().copied().collect();
 
     let mut rewriter = MarkerRewriter {
         js_payloads,
@@ -112,12 +173,12 @@ pub fn inject_js_into_bytes(wasm_bytes: &[u8], js_sources: &[&str]) -> anyhow::R
     }
 
     // Verify all expected markers were found
-    for i in 0..js_sources.len() as u32 {
+    for i in expected_markers.iter().copied() {
         if !rewriter.markers_found.contains(&i) {
             return Err(anyhow!(
                 "JS injection marker with MODULE_INDEX={i} not found in the WASM component. \
                  Expected {expected} markers but only found: {found:?}",
-                expected = js_sources.len(),
+                expected = expected_markers.len(),
                 found = rewriter.markers_found,
             ));
         }
@@ -158,8 +219,8 @@ fn find_marker_in_data(data: &[u8]) -> Option<usize> {
 }
 
 struct MarkerRewriter {
-    /// JS payloads indexed by module index: payloads[0] for MODULE_INDEX=0, etc.
-    js_payloads: Vec<Vec<u8>>,
+    /// JS payloads by MODULE_INDEX.
+    js_payloads: BTreeMap<u32, Vec<u8>>,
     /// Total size of all JS payloads combined (for memory growth calculation).
     total_payload_size: usize,
     /// Module indices of markers found during the data section scan.
@@ -238,7 +299,7 @@ impl Reencode for MarkerRewriter {
         sorted_indices.sort();
 
         for module_index in sorted_indices {
-            if let Some(payload) = self.js_payloads.get(module_index as usize) {
+            if let Some(payload) = self.js_payloads.get(&module_index) {
                 let offset_expr = wasm_encoder::ConstExpr::i32_const(current_offset as i32);
                 data.active(0, &offset_expr, payload.iter().copied());
                 self.js_mem_offsets.push((module_index, current_offset));
@@ -373,7 +434,7 @@ mod tests {
     fn test_inject_no_marker() {
         let component = wasm_encoder::Component::new();
         let bytes = component.finish();
-        let result = inject_js_into_bytes(&bytes, &["x"]);
+        let result = inject_js_into_bytes(&bytes, &["x"], &[]);
         assert!(result.is_err());
         assert!(
             result
@@ -381,6 +442,33 @@ mod tests {
                 .to_string()
                 .contains("No JS injection markers found")
         );
+    }
+
+    #[test]
+    fn rejects_lazy_module_names_that_can_collide() {
+        let module = |name: &str| LazyModule {
+            name: name.to_string(),
+            source: String::new(),
+        };
+        for name in [
+            "fs",
+            "node:fs",
+            "user",
+            "__wasm_rquickjs_builtin/x",
+            "chunk:",
+        ] {
+            let error = validate_lazy_modules(&[module(name)]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("lazy module name `{name}` must have the form `chunk:<name>`")
+            );
+        }
+        let error = validate_lazy_modules(&[module("chunk:a"), module("chunk:a")]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "lazy module name `chunk:a` is given more than once"
+        );
+        validate_lazy_modules(&[module("chunk:a"), module("chunk:fs")]).unwrap();
     }
 
     #[test]

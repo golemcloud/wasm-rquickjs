@@ -115,6 +115,8 @@ pub struct OptimizeOptions<'a> {
     /// `Some`, `init_func` must be `wizer-initialize`. The optimizer calls the
     /// template's typed source initializer without changing its Wasm bytes.
     pub sources: Option<&'a [String]>,
+    /// Modules that the initializer sources and each other import by name. They need `sources`.
+    pub lazy_modules: &'a [crate::LazyModule],
     /// Use the caller's shared compilation configuration. It must support
     /// asynchronous components. The optimizer supplies the epoch deadline for
     /// its standard initializer. Instruction fuel remains unrestricted.
@@ -193,6 +195,11 @@ pub async fn optimize_component_with_options(
         options.sources.is_none() || init_func == "wizer-initialize",
         "Initializer sources require init_func=wizer-initialize"
     );
+    anyhow::ensure!(
+        options.sources.is_some() || options.lazy_modules.is_empty(),
+        "Lazy modules require initializer sources"
+    );
+    crate::inject::validate_lazy_modules(options.lazy_modules)?;
     #[cfg(not(feature = "use-golem-wasmtime"))]
     if options.hostcall_fuel.is_some() {
         anyhow::bail!(
@@ -385,9 +392,17 @@ pub async fn optimize_component_with_options(
                 .with_subscriber(tracing::Dispatch::none())
                 .await?;
             if let Some(sources) = options.sources {
-                let initializer =
-                    instance.get_typed_func::<(&[String],), ()>(&mut store, init_func_name)?;
-                initialize_with_deadline(&mut store, (sources,), initializer).await?;
+                let lazy_modules: Vec<_> = options
+                    .lazy_modules
+                    .iter()
+                    .map(|module| (module.name.as_str(), module.source.as_str()))
+                    .collect();
+                let initializer = instance.get_typed_func::<(&[String], &[(&str, &str)]), ()>(
+                    &mut store,
+                    init_func_name,
+                )?;
+                initialize_with_deadline(&mut store, (sources, &lazy_modules[..]), initializer)
+                    .await?;
             } else {
                 let initializer = instance.get_typed_func::<(), ()>(&mut store, init_func_name)?;
                 initialize_with_deadline(&mut store, (), initializer).await?;

@@ -29,10 +29,19 @@ pub fn add_wizer_init_export(
         world.function_export(wizer_init_func);
         if has_binary_slots {
             let mut initializer = StandaloneFunc::new(WIZER_SOURCE_INITIALIZER, true);
-            initializer.set_params((
-                "sources",
-                wit_encoder::Type::List(Box::new(wit_encoder::Type::String)),
-            ));
+            initializer.set_params(wit_encoder::Params::from_iter([
+                (
+                    "sources",
+                    wit_encoder::Type::list(wit_encoder::Type::String),
+                ),
+                (
+                    "lazy-modules",
+                    wit_encoder::Type::list(wit_encoder::Type::tuple([
+                        wit_encoder::Type::String,
+                        wit_encoder::Type::String,
+                    ])),
+                ),
+            ]));
             world.function_export(initializer);
         }
         // Only templates with the matching runtime restore implementation opt in

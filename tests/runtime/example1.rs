@@ -68,6 +68,7 @@ async fn initializer_source_edits_preserve_fresh_state_and_embedded_optimization
             &[JsModuleSpec {
                 name: "helper".into(),
                 mode: EmbeddingMode::EmbedFile(dependency.clone()),
+                lazy: false,
             }],
         )
         .await?;

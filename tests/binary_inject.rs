@@ -36,6 +36,7 @@ impl BinarySlotTestBuilder {
             &[JsModuleSpec {
                 name: example_name.to_string(),
                 mode: EmbeddingMode::BinarySlot,
+                lazy: false,
             }],
             &wrapper_crate_root,
             None,

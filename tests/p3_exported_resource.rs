@@ -342,6 +342,7 @@ fn generate_and_build(temp: &Utf8TempDir) -> anyhow::Result<Utf8PathBuf> {
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::EmbedFile(js),
+            lazy: false,
         }],
         &out,
         None,

@@ -1,11 +1,29 @@
-use crate::cli::{Args, Command};
+use crate::cli::{Args, Command, LazyModuleArg};
+use camino::Utf8PathBuf;
 use clap::Parser;
 use wasm_rquickjs::{
-    EmbeddingMode, JsModuleSpec, WrapperCrateOptions, generate_dts_with_target,
+    EmbeddingMode, JsModuleSpec, LazyModule, WrapperCrateOptions, generate_dts_with_target,
     generate_wrapper_crate_with_options,
 };
 
 mod cli;
+
+fn read_js(path: &Utf8PathBuf) -> String {
+    std::fs::read_to_string(path.as_std_path()).unwrap_or_else(|err| {
+        eprintln!("Error reading JS file {path}: {err:#}");
+        std::process::exit(1);
+    })
+}
+
+fn read_lazy_modules(modules: &[LazyModuleArg]) -> Vec<LazyModule> {
+    modules
+        .iter()
+        .map(|module| LazyModule {
+            name: module.name.clone(),
+            source: read_js(&module.path),
+        })
+        .collect()
+}
 
 fn main() {
     let args = Args::parse();
@@ -25,6 +43,7 @@ fn main() {
                 vec![JsModuleSpec {
                     name: "bundle/script_module".to_string(),
                     mode: EmbeddingMode::EmbedFile(js.clone()),
+                    lazy: false,
                 }]
             } else {
                 js_modules.iter().cloned().map(JsModuleSpec::from).collect()
@@ -65,19 +84,14 @@ fn main() {
             output,
             init_func,
             js,
+            lazy_js,
             strip_core_names,
         } => {
-            let sources: Vec<String> = js
-                .iter()
-                .map(|path| {
-                    std::fs::read_to_string(path.as_std_path()).unwrap_or_else(|err| {
-                        eprintln!("Error reading JS file {path}: {err:#}");
-                        std::process::exit(1);
-                    })
-                })
-                .collect();
+            let sources: Vec<String> = js.iter().map(read_js).collect();
+            let lazy_modules = read_lazy_modules(lazy_js);
             let options = wasm_rquickjs::OptimizeOptions {
                 sources: (!js.is_empty()).then_some(sources.as_slice()),
+                lazy_modules: &lazy_modules,
                 strip_core_names: *strip_core_names,
                 ..Default::default()
             };
@@ -96,18 +110,16 @@ fn main() {
             input,
             output,
             js: js_paths,
+            lazy_js,
         } => {
-            let js_sources: Vec<String> = js_paths
-                .iter()
-                .map(|path| {
-                    std::fs::read_to_string(path.as_std_path()).unwrap_or_else(|err| {
-                        eprintln!("Error reading JS file {path}: {err:#}");
-                        std::process::exit(1);
-                    })
-                })
-                .collect();
+            let js_sources: Vec<String> = js_paths.iter().map(read_js).collect();
             let js_refs: Vec<&str> = js_sources.iter().map(|s| s.as_str()).collect();
-            if let Err(err) = wasm_rquickjs::inject_js_into_component(input, output, &js_refs) {
+            if let Err(err) = wasm_rquickjs::inject_js_with_lazy_modules(
+                input,
+                output,
+                &js_refs,
+                &read_lazy_modules(lazy_js),
+            ) {
                 eprintln!("Error injecting JS: {err:#}");
                 std::process::exit(1);
             }

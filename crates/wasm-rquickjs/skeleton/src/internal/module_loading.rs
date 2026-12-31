@@ -585,7 +585,10 @@ impl Resolver for EmbeddedModuleResolver {
             && (name == crate::JS_EXPORT_MODULE_NAME
                 || crate::JS_ADDITIONAL_MODULES
                     .iter()
-                    .any(|(module_name, _)| name == *module_name)
+                    .any(|(module_name, ..)| name == *module_name)
+                || crate::injected_lazy_modules()
+                    .iter()
+                    .any(|(module_name, _)| name == module_name)
                 || crate::modules::NATIVE_MODULE_NAMES.contains(&name))
         {
             Ok(name.to_string())
@@ -607,7 +610,10 @@ impl PrivateBuiltinResolverGuard {
             || base == "<input>"
             || crate::JS_ADDITIONAL_MODULES
                 .iter()
-                .any(|(name, _)| base == *name && !is_reserved_embedded_module_name(name))
+                .any(|(name, ..)| base == *name && !is_reserved_embedded_module_name(name))
+            || crate::injected_lazy_modules()
+                .iter()
+                .any(|(name, _)| base == name)
             || base.starts_with("data:")
             || base.starts_with("file:")
             || base.starts_with('/')
@@ -12772,12 +12778,16 @@ fn inject_module_source_prologue(
 
 #[derive(Default)]
 struct VirtualBuiltinModuleLoader {
-    modules: HashMap<String, String>,
+    modules: HashMap<String, Cow<'static, str>>,
 }
 
 impl VirtualBuiltinModuleLoader {
-    fn with_module(mut self, name: impl Into<String>, source: String) -> Self {
-        self.modules.insert(name.into(), source);
+    fn with_module(
+        mut self,
+        name: impl Into<String>,
+        source: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.modules.insert(name.into(), source.into());
         self
     }
 }
@@ -12842,10 +12852,13 @@ pub(crate) async fn initialize_module_loading(rt: &AsyncRuntime, ctx: &AsyncCont
     if !is_reserved_embedded_module_name(crate::JS_EXPORT_MODULE_NAME) {
         virtual_builtin_loader = virtual_builtin_loader.with_module(
             crate::JS_EXPORT_MODULE_NAME,
-            crate::js_export_module().to_string(),
+            crate::js_export_module(),
         );
     }
-    for (name, get_module) in crate::JS_ADDITIONAL_MODULES.iter() {
+    for (name, source) in crate::injected_lazy_modules() {
+        virtual_builtin_loader = virtual_builtin_loader.with_module(name, source.as_str());
+    }
+    for (name, get_module, _) in crate::JS_ADDITIONAL_MODULES.iter() {
         if is_reserved_embedded_module_name(name) {
             continue;
         }

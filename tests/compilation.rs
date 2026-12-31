@@ -30,6 +30,7 @@ fn default_generation_emits_locked_p3_crate() -> anyhow::Result<()> {
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::EmbedFile(js),
+            lazy: false,
         }],
         &output,
         None,
@@ -183,6 +184,7 @@ fn compilation_test(
         &[JsModuleSpec {
             name: name.to_string(),
             mode: EmbeddingMode::EmbedFile(path.join("src").join(format!("{name}.js"))),
+            lazy: false,
         }],
         &wrapper_crate_root,
         None,

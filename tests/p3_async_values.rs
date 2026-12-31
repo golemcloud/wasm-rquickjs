@@ -1159,6 +1159,7 @@ fn generate_and_build_with_features(
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::EmbedFile(js),
+            lazy: false,
         }],
         &out,
         None,

@@ -219,6 +219,7 @@ fn build_component(temp: &Utf8TempDir) -> anyhow::Result<Utf8PathBuf> {
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::EmbedFile(example_dir.join("src").join("import-abort.js")),
+            lazy: false,
         }],
         &out,
         None,

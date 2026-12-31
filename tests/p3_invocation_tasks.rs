@@ -322,6 +322,7 @@ fn build_component(
         &[JsModuleSpec {
             name: "module".to_string(),
             mode: EmbeddingMode::EmbedFile(example_dir.join("src").join("invocation-tasks.js")),
+            lazy: false,
         }],
         &out,
         None,

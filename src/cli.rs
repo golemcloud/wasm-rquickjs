@@ -39,8 +39,9 @@ pub enum Command {
         js: Option<Utf8PathBuf>,
 
         /// Advanced list of pairs consisting JS module names and how they should be loaded.
-        /// The format should be `name=from`, where `from` is either `@composition` or a path to
-        /// a JS module to be embedded
+        /// The format should be `name=from`, where `from` is `@composition`, `@slot` or a path to
+        /// a JS module to be embedded. `name=@lazy:from` registers an additional module without
+        /// importing it during initialization, so that it evaluates on its first import
         #[arg(long, conflicts_with = "js")]
         js_modules: Vec<JsModuleSpecArg>,
 
@@ -120,6 +121,11 @@ pub enum Command {
         #[arg(long)]
         js: Vec<Utf8PathBuf>,
 
+        /// A lazily evaluated module, as `chunk:name=path`, that the sources can import by
+        /// name. Requires `--js`
+        #[arg(long, requires = "js")]
+        lazy_js: Vec<LazyModuleArg>,
+
         /// Remove core Wasm names after preinitialization.
         #[arg(long)]
         strip_core_names: bool,
@@ -139,6 +145,10 @@ pub enum Command {
         /// then additional modules in order).
         #[arg(long, required = true)]
         js: Vec<Utf8PathBuf>,
+
+        /// A lazily evaluated module, as `chunk:name=path`, that the sources can import by name
+        #[arg(long)]
+        lazy_js: Vec<LazyModuleArg>,
     },
     /// Extract a name table from a named component (use the production post-Wizer output for optimized builds).
     ExtractNames {
@@ -160,6 +170,26 @@ pub enum Command {
         #[arg(required = true)]
         frames: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct LazyModuleArg {
+    pub name: String,
+    pub path: Utf8PathBuf,
+}
+
+impl FromStr for LazyModuleArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (name, path) = s
+            .split_once('=')
+            .ok_or_else(|| format!("Invalid lazy module: {s}"))?;
+        Ok(LazyModuleArg {
+            name: name.to_string(),
+            path: path.into(),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +230,7 @@ impl FromStr for DependencySpecArg {
 pub struct JsModuleSpecArg {
     pub name: String,
     pub mode: EmbeddingMode,
+    pub lazy: bool,
 }
 
 impl From<JsModuleSpecArg> for JsModuleSpec {
@@ -207,6 +238,7 @@ impl From<JsModuleSpecArg> for JsModuleSpec {
         JsModuleSpec {
             name: value.name,
             mode: value.mode,
+            lazy: value.lazy,
         }
     }
 }
@@ -220,11 +252,15 @@ impl FromStr for JsModuleSpecArg {
             return Err(format!("Invalid JS module spec: {s}"));
         }
         let name = parts[0].to_string();
-        let mode = match parts[1] {
+        let (lazy, from) = match parts[1].strip_prefix("@lazy:") {
+            Some(from) => (true, from),
+            None => (false, parts[1]),
+        };
+        let mode = match from {
             "@composition" => EmbeddingMode::Composition,
             "@slot" => EmbeddingMode::BinarySlot,
             path => EmbeddingMode::EmbedFile(Utf8Path::new(path).to_path_buf()),
         };
-        Ok(JsModuleSpecArg { name, mode })
+        Ok(JsModuleSpecArg { name, mode, lazy })
     }
 }
