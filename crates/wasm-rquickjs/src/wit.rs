@@ -5,6 +5,7 @@ use wit_parser::Resolve;
 
 pub(crate) const WIZER_RESTORE_CAPABILITY: &str = "wasm-rquickjs-wizer-restore-v1";
 pub(crate) const WIZER_SOURCE_INITIALIZER: &str = "wizer-initialize-with-source";
+pub(crate) const WIZER_BASE_INITIALIZER: &str = "wizer-initialize-base";
 
 /// The world-level import that supplies `@composition` JavaScript modules.
 pub(crate) const GET_SCRIPT_IMPORT: &str = "get-script";
@@ -23,6 +24,7 @@ pub fn add_wizer_init_export(
     wit_root: &Utf8Path,
     world: Option<&str>,
     has_binary_slots: bool,
+    has_source_free_base: bool,
 ) -> anyhow::Result<()> {
     modify_world(wit_root, world, |world| {
         let wizer_init_func = StandaloneFunc::new("wizer-initialize", true);
@@ -34,6 +36,9 @@ pub fn add_wizer_init_export(
                 wit_encoder::Type::List(Box::new(wit_encoder::Type::String)),
             ));
             world.function_export(initializer);
+        }
+        if has_source_free_base {
+            world.function_export(StandaloneFunc::new(WIZER_BASE_INITIALIZER, true));
         }
         // Only templates with the matching runtime restore implementation opt in
         // to deterministic optimizer entropy and clocks.

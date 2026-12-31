@@ -263,6 +263,12 @@ fn generate_guest_impl(
                             crate::internal::wizer_initialize().await;
                         }
                     });
+                } else if name == crate::wit::WIZER_BASE_INITIALIZER {
+                    func_impls.push(quote! {
+                        async fn wizer_initialize_base() {
+                            crate::internal::wizer_initialize_base().await;
+                        }
+                    });
                 } else if name == "wizer-initialize" {
                     func_impls.push(quote! {
                         async fn wizer_initialize() {

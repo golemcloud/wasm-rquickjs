@@ -64,7 +64,7 @@ mod wit;
 pub use inject::{SLOT_END_MAGIC, SLOT_MAGIC, create_marker_file, inject_js_into_component};
 #[cfg(feature = "optimize")]
 pub use optimize::{
-    CompilationCacheStats, OptimizeOptions, OptimizeResult, optimize_component,
+    CompilationCacheStats, OptimizeOptions, OptimizeResult, RuntimeBaseStats, optimize_component,
     optimize_component_with_options,
 };
 
@@ -281,6 +281,12 @@ pub fn generate_wrapper_crate_with_options(
         &context.output.join("wit"),
         world,
         js_modules.iter().any(|module| module.mode.is_binary_slot()),
+        // The runtime evaluates its init module with the built-ins, so a slot for that
+        // module leaves no state that is independent of the sources.
+        js_modules.iter().any(|module| module.mode.is_binary_slot())
+            && !js_modules.iter().any(|module| {
+                module.mode.is_binary_slot() && module.name == "wasm-rquickjs-runtime-init"
+            }),
     )
     .context("Failed to add wizer-initialize export to the WIT world")?;
 
