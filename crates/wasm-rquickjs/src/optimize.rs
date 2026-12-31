@@ -525,22 +525,6 @@ async fn initialize_with_deadline<
     }
 }
 
-/// Prefixes for imports that are handled by real implementations
-/// and should not be stubbed with traps. Only list the specific WASI
-/// namespaces that wasmtime-wasi, wasmtime-wasi-http, and the logging
-/// stub actually register — not all `wasi:*` (e.g. `wasi:blobstore`
-/// and `wasi:keyvalue` are NOT provided and must be stubbed).
-const KNOWN_IMPORT_PREFIXES: &[&str] = &[
-    "wasi:io/",
-    "wasi:clocks/",
-    "wasi:filesystem/",
-    "wasi:random/",
-    "wasi:cli/",
-    "wasi:sockets/",
-    "wasi:http/",
-    "wasi:logging/",
-];
-
 /// Collect resource types that appear in WASI imports.
 ///
 /// Non-WASI interfaces (like `golem:agent/host`) can re-export WASI resource
@@ -556,10 +540,7 @@ fn collect_wasi_resource_types(component: &Component, engine: &Engine) -> Vec<Re
     let component_type = component.component_type();
 
     for (import_name, item) in component_type.imports(engine) {
-        if KNOWN_IMPORT_PREFIXES
-            .iter()
-            .any(|prefix| import_name.starts_with(prefix))
-        {
+        if crate::wit::is_provided_import(import_name) {
             collect_resource_types_from_item(&item.ty, engine, &mut known);
         }
     }
@@ -606,10 +587,7 @@ fn stub_unknown_imports(
     let wasi_resources = collect_wasi_resource_types(component, &engine);
 
     for (import_name, item) in component_type.imports(&engine) {
-        if KNOWN_IMPORT_PREFIXES
-            .iter()
-            .any(|prefix| import_name.starts_with(prefix))
-        {
+        if crate::wit::is_provided_import(import_name) {
             continue;
         }
 

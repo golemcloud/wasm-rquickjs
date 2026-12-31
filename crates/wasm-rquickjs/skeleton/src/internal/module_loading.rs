@@ -3,6 +3,7 @@
 //! Rust owns package resolution, module classification, static CommonJS analysis, and
 //! facade declaration here. JavaScript owns mutable CommonJS state and lifecycle.
 
+use super::source_positions::RewrittenSource;
 use indexmap::IndexMap;
 use rquickjs::convert::Coerced;
 use rquickjs::function::This;
@@ -993,12 +994,13 @@ impl Loader for DataUrlLoader {
             // request independently of the engine's module cache. Legacy
             // `assert { ... }` remains a syntax error.
             let processed = process_static_import_attrs(&source, path);
-            if let Some(error_source) = esm_preflight_error_module_source(&processed.source, false)
+            if let Some(error_source) =
+                esm_preflight_error_module_source(&processed.source.text, false)
             {
                 return Module::declare(ctx.clone(), path, error_source.as_bytes().to_vec());
             }
             if let Some(error_source) =
-                data_url_simple_identifier_error_module_source(&processed.source)
+                data_url_simple_identifier_error_module_source(&processed.source.text)
             {
                 return Module::declare(ctx.clone(), path, error_source.as_bytes().to_vec());
             }
@@ -1009,10 +1011,10 @@ impl Loader for DataUrlLoader {
                 .unwrap_or_else(|| url_only_import_meta_init(source_url));
             let injected = inject_module_source_prologue(
                 init.filename.as_deref(),
-                &processed.source,
+                &processed.source.text,
                 processed.dynamic_import_binding_names.as_ref(),
             );
-            declare_module_with_import_meta(ctx, path, &injected, &init)
+            declare_module_with_import_meta(ctx, path, &injected.text, &init)
         } else {
             let escaped_mime = Self::js_string_escape(base_mime);
             let escaped_path = Self::js_string_escape(path);
@@ -1303,7 +1305,7 @@ fn read_closed_import_specifier_literal(
 /// - If valid, strips the `with { ... }` clause so QuickJS can parse it.
 /// - `assert { ... }` is left unchanged (QuickJS will throw SyntaxError).
 struct ProcessedStaticImportAttrs {
-    source: String,
+    source: RewrittenSource,
     dynamic_import_binding_names: Option<(String, String)>,
     // Keep this result alive through Module::declare, which synchronously
     // resolves static requests even in compile-only mode. Failed parsing or
@@ -1312,7 +1314,10 @@ struct ProcessedStaticImportAttrs {
 }
 
 impl ProcessedStaticImportAttrs {
-    fn plain(source: String) -> Self {
+    /// A generated module that replaces the original source.
+    fn plain(text: String) -> Self {
+        let mut source = RewrittenSource::default();
+        source.insert(&text);
         Self {
             source,
             dynamic_import_binding_names: None,
@@ -1353,14 +1358,14 @@ fn process_import_attrs_inner(
 ) -> ProcessedStaticImportAttrs {
     let bytes = source.as_bytes();
     let len = bytes.len();
-    let mut result = String::with_capacity(len);
+    let mut result = RewrittenSource::with_capacity(len);
     let mut i = 0;
     let mut dynamic_import_binding_names = inherited_dynamic_import_binding_names;
     let mut rewrote_dynamic_import = false;
 
     while i < len {
         if let Some(next) = skip_non_code(source, i, true) {
-            result.push_str(&source[i..next]);
+            result.copy(source, i..next);
             i = next;
             continue;
         }
@@ -1385,7 +1390,7 @@ fn process_import_attrs_inner(
 
             if i < len && bytes[i] == b'(' {
                 if is_object_method_shorthand_import(source, import_start, i) {
-                    result.push_str(&source[import_start..i]);
+                    result.copy(source, import_start..i);
                     continue;
                 }
                 let (dynamic_import_reaction_name, dynamic_import_with_trace_name) =
@@ -1409,11 +1414,11 @@ fn process_import_attrs_inner(
                     parent_url_expression,
                 ) {
                     rewrote_dynamic_import = true;
-                    result.push_str(&rewritten);
+                    result.insert(&rewritten);
                     i = next;
                     continue;
                 }
-                result.push_str(&source[import_start..i]);
+                result.copy(source, import_start..i);
                 continue;
             }
 
@@ -1511,18 +1516,18 @@ fn process_import_attrs_inner(
                         }
 
                         // Valid: strip the with clause, keep everything else
-                        result.push_str(&source[import_start..spec_lit_start]);
-                        result.push_str(&rewrite_import_specifier_literal(
+                        result.copy(source, import_start..spec_lit_start);
+                        result.insert(&rewrite_import_specifier_literal(
                             &source[spec_lit_start..spec_lit_end],
                             specifier,
                             attr_info.type_value.as_deref(),
                         ));
-                        result.push_str(&source[spec_lit_end..after_spec]);
+                        result.copy(source, spec_lit_end..after_spec);
                         continue;
                     } else {
                         // 'with' not followed by '{', not import attrs
                         i = with_start;
-                        result.push_str(&source[import_start..i]);
+                        result.copy(source, import_start..i);
                         continue;
                     }
                 }
@@ -1534,14 +1539,14 @@ fn process_import_attrs_inner(
                     return ProcessedStaticImportAttrs::plain(error_module);
                 }
 
-                result.push_str(&source[import_start..i]);
+                result.copy(source, import_start..i);
                 continue;
             }
 
             // Not a bare import string - check for named/namespace imports with 'from'
             // For now, scan for 'from' followed by a string and then 'with'
             // Skip complex patterns and output as-is
-            result.push_str(&source[import_start..i]);
+            result.copy(source, import_start..i);
             continue;
         }
 
@@ -1552,7 +1557,7 @@ fn process_import_attrs_inner(
             .position(|byte| matches!(byte, b'i' | b'\'' | b'"' | b'`' | b'/'))
             .map(|offset| next + offset)
             .unwrap_or(len);
-        result.push_str(&source[start..i]);
+        result.copy(source, start..i);
     }
 
     ProcessedStaticImportAttrs {
@@ -1663,7 +1668,8 @@ fn rewrite_dynamic_import_call(
                         parent_filename_expression,
                         parent_url_expression,
                     )
-                    .source;
+                    .source
+                    .text;
                     return Some((
                         format!(
                             "((__wasm_rquickjs_specifier,__wasm_rquickjs_options)=>{}(()=>{}({},{},__wasm_rquickjs_specifier,__wasm_rquickjs_options,true,(__wasm_rquickjs_prepared)=>import(__wasm_rquickjs_prepared))))({},{})",
@@ -1829,7 +1835,8 @@ fn rewrite_dynamic_import_expression_call(
                     parent_filename_expression,
                     parent_url_expression,
                 )
-                .source;
+                .source
+                .text;
                 return Some((
                     format!(
                         "((__wasm_rquickjs_specifier)=>{}(()=>{}({},{},__wasm_rquickjs_specifier,undefined,false,(__wasm_rquickjs_prepared)=>import(__wasm_rquickjs_prepared))))({})",
@@ -1865,7 +1872,8 @@ fn rewrite_dynamic_import_expression_call(
         parent_filename_expression,
         parent_url_expression,
     )
-    .source;
+    .source
+    .text;
     i += 1;
     let options_start = i;
     let mut call_paren_depth = 1usize;
@@ -1889,7 +1897,8 @@ fn rewrite_dynamic_import_expression_call(
                         parent_filename_expression,
                         parent_url_expression,
                     )
-                    .source;
+                    .source
+                    .text;
                     return Some((
                         format!(
                             "((__wasm_rquickjs_specifier,__wasm_rquickjs_options)=>{}(()=>{}({},{},__wasm_rquickjs_specifier,__wasm_rquickjs_options,true,(__wasm_rquickjs_prepared)=>import(__wasm_rquickjs_prepared))))({},{})",
@@ -12280,7 +12289,7 @@ fn rewrite_cjs_template_expressions(
                     parent_url_expression,
                 );
                 let (prepared, eval_rewrote) =
-                    rewrite_cjs_direct_eval(&processed.source, filename, names);
+                    rewrite_cjs_direct_eval(&processed.source.text, filename, names);
                 if nested_rewrote
                     || processed.dynamic_import_binding_names.is_some()
                     || eval_rewrote
@@ -12335,7 +12344,8 @@ fn prepare_cjs_source<'js>(
         &filename_expression,
         &parent_url_expression,
     );
-    let (prepared, rewrote_eval) = rewrite_cjs_direct_eval(&processed.source, &filename, &names);
+    let (prepared, rewrote_eval) =
+        rewrite_cjs_direct_eval(&processed.source.text, &filename, &names);
     let result = Object::new(ctx.clone())?;
     result.set("source", prepared)?;
     if processed.dynamic_import_binding_names.is_some() || rewrote_eval || rewrote_template {
@@ -12725,7 +12735,7 @@ fn inject_module_source_prologue(
     main_filename: Option<&str>,
     source: &str,
     dynamic_import_binding_names: Option<&(String, String)>,
-) -> String {
+) -> RewrittenSource {
     let global_name = unique_internal_name(source, "__wasm_rquickjs_global");
     let mut prologue = format!("const {global_name}=import.meta.__wasm_rquickjs_global;");
     if let Some((dynamic_import_reaction_name, dynamic_import_with_trace_name)) =
@@ -12754,20 +12764,35 @@ fn inject_module_source_prologue(
             )
         })
         .unwrap_or_else(|| "false".to_string());
-    let source = rewrite_import_meta_main(source, &main_expr);
-
-    if let Some(rest) = source.strip_prefix("#!") {
-        if let Some(newline_pos) = rest.find('\n') {
-            let shebang_line = &source[..2 + newline_pos + 1];
-            let remaining = &source[2 + newline_pos + 1..];
-            format!("{}{}\n{}", shebang_line, prologue, remaining)
-        } else {
-            // Shebang with no newline — entire file is the shebang
-            format!("{}\n{}", source, prologue)
+    let mut injected = RewrittenSource::with_capacity(prologue.len() + 1 + source.len());
+    let body_start = match source.strip_prefix("#!").map(|rest| rest.find('\n')) {
+        // The prologue follows the shebang line.
+        Some(Some(newline)) => {
+            let body_start = 2 + newline + 1;
+            injected.copy(source, 0..body_start);
+            body_start
         }
-    } else {
-        format!("{}\n{}", prologue, source)
+        // The entire file is the shebang.
+        Some(None) => {
+            injected.copy(source, 0..source.len());
+            injected.insert("\n");
+            source.len()
+        }
+        None => 0,
+    };
+    injected.insert(&prologue);
+    injected.insert("\n");
+    let mut copied = body_start;
+    for (start, end) in import_meta_main_spans(source) {
+        if start < body_start {
+            continue;
+        }
+        injected.copy(source, copied..start);
+        injected.insert(&main_expr);
+        copied = end;
     }
+    injected.copy(source, copied..source.len());
+    injected
 }
 
 #[derive(Default)]
@@ -12797,10 +12822,13 @@ impl Loader for VirtualBuiltinModuleLoader {
         let processed = process_static_import_attrs(source, path);
         let injected = inject_module_source_prologue(
             None,
-            &processed.source,
+            &processed.source.text,
             processed.dynamic_import_binding_names.as_ref(),
         );
-        declare_module_with_import_meta(ctx, path, &injected, &init)
+        if super::preinit::is_active() {
+            super::source_positions::record(path, source, &processed.source, &injected);
+        }
+        declare_module_with_import_meta(ctx, path, &injected.text, &init)
     }
 }
 
@@ -13212,11 +13240,11 @@ pub(crate) async fn initialize_module_loading(rt: &AsyncRuntime, ctx: &AsyncCont
     .await;
 }
 
-fn rewrite_import_meta_main(source: &str, replacement: &str) -> String {
-    if !source.contains("import") {
-        return source.to_string();
-    }
+fn import_meta_main_spans(source: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
+    if !source.contains("import") {
+        return spans;
+    }
     let _ = scan_code_positions(source, true, |i, _| {
         if let Some(end) = parse_import_meta_main_span(source, i) {
             spans.push((i, end));
@@ -13225,16 +13253,7 @@ fn rewrite_import_meta_main(source: &str, replacement: &str) -> String {
             ControlFlow::Continue(None)
         }
     });
-
-    if spans.is_empty() {
-        return source.to_string();
-    }
-
-    let mut rewritten = source.to_string();
-    for (start, end) in spans.into_iter().rev() {
-        rewritten.replace_range(start..end, replacement);
-    }
-    rewritten
+    spans
 }
 
 fn parse_import_meta_main_span(source: &str, pos: usize) -> Option<usize> {
@@ -13302,7 +13321,7 @@ fn declare_esm_file_module_from_source<'js>(
     let fs_abs_path = ensure_absolute_path(fs_path);
     let module_abs_path = ensure_absolute_path(module_id);
     let processed = process_static_import_attrs(&raw_source, module_id);
-    let source = &processed.source;
+    let source = &processed.source.text;
     let init = file_import_meta_init(url, fs_abs_path.clone());
 
     let globals = ctx.globals();
@@ -13331,14 +13350,14 @@ fn declare_esm_file_module_from_source<'js>(
     {
         register_source_map.call::<_, ()>((
             fs_abs_path.as_str(),
-            injected.as_str(),
+            injected.text.as_str(),
             module_id,
             1,
             0,
             true,
         ))?;
     }
-    match declare_module_with_import_meta(ctx, module_id, &injected, &init) {
+    match declare_module_with_import_meta(ctx, module_id, &injected.text, &init) {
         Ok(module) => {
             if has_top_level_await {
                 mark_async_esm_module(ctx, &globals, &module_abs_path, &init.url)?;
@@ -13623,14 +13642,16 @@ mod cjs_export_analyzer_tests {
         assert!(
             rewritten
                 .source
+                .text
                 .contains("__wasm_rquickjs_import_attr_dynamic_import")
         );
         assert!(
             rewritten
                 .source
+                .text
                 .contains(r#"./typed.json", { with: { type: "json" } }"#)
         );
-        assert!(!rewritten.source.contains(r#"import("./typed.json","#));
+        assert!(!rewritten.source.text.contains(r#"import("./typed.json","#));
     }
 
     #[test]
@@ -13643,9 +13664,10 @@ mod cjs_export_analyzer_tests {
         let rewritten = process_static_import_attrs(source, "/app/main.mjs");
         let injected = inject_module_source_prologue(
             None,
-            &rewritten.source,
+            &rewritten.source.text,
             rewritten.dynamic_import_binding_names.as_ref(),
-        );
+        )
+        .text;
 
         assert!(injected.contains(
             "const __wasm_rquickjs_dynamic_import_reaction_1=__wasm_rquickjs_global.__wasm_rquickjs_dynamic_import_reaction;const __wasm_rquickjs_dynamic_import_with_trace_1=__wasm_rquickjs_global.__wasm_rquickjs_dynamic_import_with_trace;"
@@ -13700,7 +13722,7 @@ mod cjs_export_analyzer_tests {
         "#;
 
         let processed = process_static_import_attrs(source, "/app/main.mjs");
-        assert_eq!(processed.source, source);
+        assert_eq!(processed.source.text, source);
         assert!(processed.dynamic_import_binding_names.is_none());
     }
 
@@ -13710,7 +13732,7 @@ mod cjs_export_analyzer_tests {
         let source = "if (ready) {}import(\"./dep.mjs\")\n{ }";
         let processed = process_static_import_attrs(source, "/app/main.mjs");
         assert!(processed.dynamic_import_binding_names.is_some());
-        assert!(!processed.source.contains("}import("));
+        assert!(!processed.source.text.contains("}import("));
     }
 
     #[test]
@@ -13725,7 +13747,7 @@ import "./dep.js" withあ;
 
         let processed = process_static_import_attrs(source, "/app/main.mjs");
 
-        assert_eq!(processed.source, source);
+        assert_eq!(processed.source.text, source);
         assert!(processed.dynamic_import_binding_names.is_none());
     }
 
@@ -14187,7 +14209,7 @@ import "./dep.js" withあ;
 
         assert_cjs_global(&source, None);
         assert!(collect_declared_cjs_globals_in_esm(&source).is_empty());
-        assert_eq!(rewrite_import_meta_main(&source, "false"), source);
+        assert!(import_meta_main_spans(&source).is_empty());
 
         let with_require = format!("{padding}export default require;");
         assert_cjs_global(&with_require, Some("require"));
