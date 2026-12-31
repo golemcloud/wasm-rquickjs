@@ -1,4 +1,7 @@
+mod base;
 mod preinit;
+
+pub use base::RuntimeBaseStats;
 
 use anyhow::anyhow;
 use camino::Utf8Path;
@@ -8,7 +11,7 @@ use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Linker, LinkerInstance, ResourceType};
 use wasmtime::{Cache, CacheConfig, Config, Engine, Store, StoreContextMut};
 use wasmtime_wasi::p2::bindings;
-use wasmtime_wizer::{WasmtimeWizerComponent, Wizer};
+use wasmtime_wizer::Wizer;
 
 const INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -124,6 +127,14 @@ pub struct OptimizeOptions<'a> {
     /// even when parallel builds share the same directory. Wasmtime owns keys,
     /// artifact validation, atomic writes and eviction.
     pub cache_config: Option<&'a CacheConfig>,
+    /// Directory that keeps the initialized runtime base of each template. Without it, every
+    /// optimization with `sources` initializes the base again; the output is the same.
+    ///
+    /// A file is about as large as the initialized memory of the template (17 MB for a
+    /// full-featured one). Its name depends on the template bytes and the optimizer version.
+    /// Damaged files are replaced and writes are atomic, so concurrent builds can share the
+    /// directory. The caller owns eviction.
+    pub base_cache_dir: Option<&'a std::path::Path>,
     /// Remove core WebAssembly `name` sections after taking the snapshot.
     /// Component names and all other metadata are retained.
     pub strip_core_names: bool,
@@ -140,6 +151,10 @@ pub struct CompilationCacheStats {
 pub struct OptimizeResult {
     /// `None` when no `OptimizeOptions::cache_config` was supplied.
     pub compilation_cache: Option<CompilationCacheStats>,
+    /// How the snapshot differs from the runtime base of the template. `None` when the
+    /// application was not initialized on a separate base: without `OptimizeOptions::sources`,
+    /// or with a template that does not export `wizer-initialize-base`.
+    pub runtime_base: Option<RuntimeBaseStats>,
 }
 
 /// Pre-initialize a WebAssembly component using Wizer with default options.
@@ -181,7 +196,15 @@ pub async fn optimize_component(
 /// Pre-initialize a WebAssembly component using Wizer with explicit options.
 ///
 /// Behaves like [`optimize_component`], with optional source input, caller-supplied
-/// engine configuration and native compilation caching. The guest-to-host copy
+/// engine configuration and native compilation caching.
+///
+/// With source input, templates that export `wizer-initialize-base` are initialized in two
+/// stages. The base stage initializes the runtime and the built-ins without the sources. The
+/// application stage evaluates the sources in a fresh instance with the restored base, so all
+/// applications of a template share the memory layout of the base. Each stage has its own
+/// deadline and starts with the same deterministic clocks and entropy.
+///
+/// The guest-to-host copy
 /// budget on Golem's Wasmtime fork applies to initialization and snapshot extraction.
 pub async fn optimize_component_with_options(
     input: &Utf8Path,
@@ -243,36 +266,41 @@ pub async fn optimize_component_with_options(
     let engine = Engine::new(&config)?;
 
     let stderr = preinit::Stderr::default();
-    let mut wasi_builder = wasmtime_wasi::WasiCtxBuilder::new();
-    // Forward guest stdout/stderr so Wizer failures preserve the original JS/Rust
-    // diagnostics instead of collapsing into a bare trap.
-    wasi_builder.inherit_stdout().stderr(stderr.clone());
+    let new_store = || -> wasmtime::Result<Store<WizerHost>> {
+        let mut wasi_builder = wasmtime_wasi::WasiCtxBuilder::new();
+        // Forward guest stdout/stderr so Wizer failures preserve the original JS/Rust
+        // diagnostics instead of collapsing into a bare trap.
+        wasi_builder.inherit_stdout().stderr(stderr.clone());
 
-    #[cfg(feature = "use-golem-wasmtime")]
-    let (wasi, io_ctx) = wasi_builder.build();
-    #[cfg(not(feature = "use-golem-wasmtime"))]
-    let wasi = wasi_builder.build();
+        #[cfg(feature = "use-golem-wasmtime")]
+        let (wasi, io_ctx) = wasi_builder.build();
+        #[cfg(not(feature = "use-golem-wasmtime"))]
+        let wasi = wasi_builder.build();
 
-    let mut store = Store::new(
-        &engine,
-        WizerHost {
-            table: wasmtime::component::ResourceTable::new(),
-            wasi,
-            wasi_http: wasmtime_wasi_http::WasiHttpCtx::new(),
-            #[cfg(feature = "use-golem-wasmtime")]
-            io_ctx,
-        },
-    );
+        let mut store = Store::new(
+            &engine,
+            WizerHost {
+                table: wasmtime::component::ResourceTable::new(),
+                wasi,
+                wasi_http: wasmtime_wasi_http::WasiHttpCtx::new(),
+                #[cfg(feature = "use-golem-wasmtime")]
+                io_ctx,
+            },
+        );
 
-    if store.get_fuel().is_ok() {
-        store.set_fuel(u64::MAX)?;
-    }
-    store.set_epoch_deadline(u64::MAX);
+        if store.get_fuel().is_ok() {
+            store.set_fuel(u64::MAX)?;
+        }
+        store.set_epoch_deadline(u64::MAX);
 
-    #[cfg(feature = "use-golem-wasmtime")]
-    if let Some(fuel) = options.hostcall_fuel {
-        store.set_hostcall_fuel(fuel);
-    }
+        #[cfg(feature = "use-golem-wasmtime")]
+        if let Some(fuel) = options.hostcall_fuel {
+            store.set_hostcall_fuel(fuel);
+        }
+        Ok(store)
+    };
+    let mut store = new_store()?;
+    let mut runtime_base = None;
 
     let init_func_name = if options.sources.is_some() {
         crate::wit::WIZER_SOURCE_INITIALIZER
@@ -375,15 +403,59 @@ pub async fn optimize_component_with_options(
 
     let optimized = async {
         if standard_initializer {
-            let (context, instrumented) = wizer.instrument_component(&wasm_bytes)?;
+            let (context, mut instrumented) = wizer.instrument_component(&wasm_bytes)?;
+            let layout = match options.sources {
+                Some(_) => base::StateLayout::instrument(&mut instrumented)
+                    .map_err(wasmtime::Error::from_anyhow)?,
+                None => None,
+            };
             let compile_engine = engine.clone();
             let component =
                 tokio::task::spawn_blocking(move || Component::new(&compile_engine, &instrumented))
                     .await??;
+            let base = match &layout {
+                Some(layout) => {
+                    let file = options
+                        .base_cache_dir
+                        .map(|directory| base::BaseFile::new(directory, &wasm_bytes));
+                    let cached = file.as_ref().and_then(|file| file.load(layout));
+                    let is_cached = cached.is_some();
+                    let base = match cached {
+                        Some(base) => base,
+                        None => {
+                            base::ensure_restorable(&wasm_bytes)
+                                .map_err(wasmtime::Error::from_anyhow)?;
+                            let mut store = new_store()?;
+                            let instance = instantiate(&mut store, &component)
+                                .with_subscriber(tracing::Dispatch::none())
+                                .await?;
+                            let initializer = instance.get_typed_func::<(), ()>(
+                                &mut store,
+                                crate::wit::WIZER_BASE_INITIALIZER,
+                            )?;
+                            initialize_with_deadline(&mut store, (), initializer).await?;
+                            ensure_no_live_resources(&mut store)?;
+                            let base =
+                                base::RuntimeBase::capture(layout, &mut store, instance).await;
+                            if let Some(file) = &file
+                                && let Err(error) = file.store(&base)
+                            {
+                                eprintln!("Warning: cannot cache the runtime base: {error}");
+                            }
+                            base
+                        }
+                    };
+                    Some((base, is_cached))
+                }
+                None => None,
+            };
             // Instantiation can execute core start functions that call HTTP imports.
             let instance = instantiate(&mut store, &component)
                 .with_subscriber(tracing::Dispatch::none())
                 .await?;
+            if let Some((base, _)) = &base {
+                base.restore(&mut store, instance).await?;
+            }
             if let Some(sources) = options.sources {
                 let initializer =
                     instance.get_typed_func::<(&[String],), ()>(&mut store, init_func_name)?;
@@ -392,20 +464,18 @@ pub async fn optimize_component_with_options(
                 let initializer = instance.get_typed_func::<(), ()>(&mut store, init_func_name)?;
                 initialize_with_deadline(&mut store, (), initializer).await?;
             }
-            if !store.data().table.is_empty() || store.concurrent_state_table_size() != 0 {
-                return Err(wasmtime::Error::msg(
-                    "Cannot snapshot live host resources or async handles; finish requests and consume or cancel response bodies during module initialization",
-                ));
-            }
-            wizer
-                .snapshot_component(
-                    &context,
-                    &mut WasmtimeWizerComponent {
-                        store: &mut store,
-                        instance,
-                    },
-                )
-                .await
+            ensure_no_live_resources(&mut store)?;
+            let mut state = base::MeasuredInstance::new(
+                &mut store,
+                instance,
+                base.as_ref().map(|(base, _)| base),
+            );
+            let optimized = wizer.snapshot_component(&context, &mut state).await?;
+            runtime_base = base.as_ref().map(|(_, cached)| RuntimeBaseStats {
+                cached: *cached,
+                ..state.stats
+            });
+            Ok(optimized)
         } else {
             wizer
                 .run_component(&mut store, &wasm_bytes, instantiate)
@@ -442,7 +512,16 @@ pub async fn optimize_component_with_options(
             hits: cache.cache_hits(),
             misses: cache.cache_misses(),
         }),
+        runtime_base,
     })
+}
+
+fn ensure_no_live_resources(store: &mut Store<WizerHost>) -> wasmtime::Result<()> {
+    wasmtime::ensure!(
+        store.data().table.is_empty() && store.concurrent_state_table_size() == 0,
+        "Cannot snapshot live host resources or async handles; finish requests and consume or cancel response bodies during module initialization"
+    );
+    Ok(())
 }
 
 async fn initialize_with_deadline<

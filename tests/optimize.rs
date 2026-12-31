@@ -9,6 +9,8 @@ mod p3_build;
 mod preinit_tests;
 #[path = "optimize/source_input.rs"]
 mod source_input_tests;
+#[path = "optimize/two_stage.rs"]
+mod two_stage_tests;
 
 // Initialization mutates the last byte, so verifying the optimized component
 // checks that snapshot extraction retained memory, not just that Wizer returned.

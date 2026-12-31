@@ -403,6 +403,8 @@ async fn finish_module_promise<'js>(
 enum InitState {
     NotStarted,
     InProgress,
+    /// The runtime and the built-ins are ready, but no application module is loaded.
+    WizerBaseInitialized,
     WizerPreInitialized,
     Done,
     Failed,
@@ -503,6 +505,9 @@ pub async fn ensure_initialized() -> &'static JsState {
                 super::invocation::finish(super::invocation::RUNTIME_OWNER);
                 initializing.complete(InitState::Done);
                 return state;
+            }
+            InitState::WizerBaseInitialized => {
+                panic!("Only the runtime base is initialized; no application module is loaded")
             }
             InitState::Done => {
                 return unsafe { STATE.as_ref().unwrap() };
@@ -1174,18 +1179,40 @@ pub fn run_sync<T: 'static>(future: impl Future<Output = T>) -> T {
     wit_bindgen_p3::rt::async_support::block_on(future)
 }
 
-/// Fully initializes the P3 QuickJS runtime and leaves it quiescent for Wizer to snapshot.
+/// Initializes the runtime and the built-ins without reading any application source, and leaves
+/// them quiescent. The resulting state depends only on the template.
 #[allow(static_mut_refs)]
-pub async fn wizer_initialize() {
+pub async fn wizer_initialize_base() {
     super::preinit::begin();
-
     let initializing = Initializing::begin();
     let state = JsState::new_base().await;
     unsafe {
         STATE = Some(state);
     }
     let state = unsafe { STATE.as_ref().unwrap() };
-    state.finish_init().await;
+    state.init_engine().await;
+    settle_for_snapshot(state).await;
+    super::preinit::complete();
+    initializing.complete(InitState::WizerBaseInitialized);
+}
+
+/// Evaluates the application on the initialized base, which it creates first unless the optimizer
+/// restored one, and leaves the runtime quiescent for Wizer to snapshot.
+#[allow(static_mut_refs)]
+pub async fn wizer_initialize() {
+    if !matches!(unsafe { INIT }, InitState::WizerBaseInitialized) {
+        wizer_initialize_base().await;
+    }
+    super::preinit::begin();
+    let initializing = Initializing::begin();
+    let state = unsafe { STATE.as_ref().unwrap() };
+    state.init_user_module().await;
+    settle_for_snapshot(state).await;
+    super::preinit::complete();
+    initializing.complete(InitState::WizerPreInitialized);
+}
+
+async fn settle_for_snapshot(state: &JsState) {
     drain_and_idle(state).await;
     super::runtime_services::with_component_context(&state.ctx, async |ctx| {
         ctx.run_gc();
@@ -1202,9 +1229,6 @@ pub async fn wizer_initialize() {
     })
     .await;
     assert!(timers_empty, "pending timers/tasks at snapshot time");
-
-    super::preinit::complete();
-    initializing.complete(InitState::WizerPreInitialized);
 }
 
 pub fn acquire_js_resource<'js>(ctx: &Ctx<'js>, resource: Object<'js>) -> rquickjs::Result<usize> {

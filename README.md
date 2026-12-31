@@ -268,10 +268,28 @@ wasm-rquickjs optimize --input template.wasm --output app.wasm --js bundle.js
 ```
 
 This runs application initialization on every build and writes a self-contained
-snapshot. It does not deploy external source files or reuse initialized JavaScript
-state. The same template still supports `inject-js` without Wizer for quick builds.
+snapshot. It does not deploy external source files or reuse the state of another
+application. The same template still supports `inject-js` without Wizer for quick builds.
 Source strings move into the template's existing lazy module storage. A wrong
 source count or a second source-initializer call traps.
+
+**Two-stage pre-initialization:** these templates also export
+`wizer-initialize-base: async func()`. With source input, the optimizer first runs
+that base stage, which initializes the runtime and the built-ins without any
+application source. It then restores the resulting memory and globals into a fresh
+instance and evaluates the application there. All applications of a template thus
+start from the same memory image, and only the pages that an application changes
+or adds differ. The output is one ordinary snapshot of the template. Each stage
+starts with the same deterministic clocks and entropy, applies the same I/O policy
+and has 30 seconds to complete.
+`OptimizeOptions.base_cache_dir` keeps the base of each template on disk, so later
+builds skip the base stage; it does not change the output. The caller owns the
+directory and its eviction. `OptimizeResult.runtime_base` reports whether the base
+came from that directory and how many 4 KiB pages of it the application changed.
+A module loads its embedded source when it is first imported, not when the runtime
+starts. A template whose `wasm-rquickjs-runtime-init` module is a slot has no
+source-independent base; it does not export the base stage and initializes in one stage.
+Components with injected source, and templates without the export, also use one stage.
 Before instrumentation, the optimizer re-encodes the unchanged template to
 compact padded instruction encodings, as slot injection does. Source text is
 not part of those instrumented bytes or their native compilation cache key.
@@ -299,8 +317,8 @@ configuration in `engine_config`, and opt into native compilation caching throug
 hits and misses, including when parallel builds share a directory. Wasmtime owns
 cache keys, validation, atomic writes and eviction. Callers choose the cache
 directory and size policy; Wasmtime's size limits are asynchronous soft limits,
-not a hard disk quota. Only native compilation is shared; each operation creates
-a fresh engine, store, instance and WASI context. Use `init_func = "wizer-initialize"`
+not a hard disk quota. `cache_config` shares only native compilation; each operation
+creates a fresh engine, store, instance and WASI context. Use `init_func = "wizer-initialize"`
 with source input; custom initializers remain available without source input.
 
 **The filesystem is unavailable during pre-initialization.** Path-based file

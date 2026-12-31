@@ -12770,15 +12770,20 @@ fn inject_module_source_prologue(
     }
 }
 
-#[derive(Default)]
-struct VirtualBuiltinModuleLoader {
-    modules: HashMap<String, String>,
-}
+struct VirtualBuiltinModuleLoader;
 
-impl VirtualBuiltinModuleLoader {
-    fn with_module(mut self, name: impl Into<String>, source: String) -> Self {
-        self.modules.insert(name.into(), source);
-        self
+/// Reads the source of an embedded module when the module is loaded, so that the loader can be
+/// part of a runtime base that is initialized before the application sources are known.
+fn embedded_module_source(name: &str) -> Option<Cow<'static, str>> {
+    if is_reserved_embedded_module_name(name) {
+        None
+    } else if name == crate::JS_EXPORT_MODULE_NAME {
+        Some(Cow::Borrowed(crate::js_export_module()))
+    } else {
+        crate::JS_ADDITIONAL_MODULES
+            .iter()
+            .find(|(module, _)| *module == name)
+            .map(|(_, get_module)| Cow::Owned(get_module()))
     }
 }
 
@@ -12789,12 +12794,12 @@ impl Loader for VirtualBuiltinModuleLoader {
         path: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
-        let Some(source) = self.modules.get(path) else {
+        let Some(source) = embedded_module_source(path) else {
             return Err(Error::new_loading(path));
         };
         let init =
             url_only_import_meta_init(format!("file:///__wasm_rquickjs_virtual__/{}.mjs", path));
-        let processed = process_static_import_attrs(source, path);
+        let processed = process_static_import_attrs(&source, path);
         let injected = inject_module_source_prologue(
             None,
             &processed.source,
@@ -12838,25 +12843,10 @@ pub(crate) async fn initialize_module_loading(rt: &AsyncRuntime, ctx: &AsyncCont
         (CjsEvalResolver, file_resolver, NodeModuleErrorResolver),
     );
 
-    let mut virtual_builtin_loader = VirtualBuiltinModuleLoader::default();
-    if !is_reserved_embedded_module_name(crate::JS_EXPORT_MODULE_NAME) {
-        virtual_builtin_loader = virtual_builtin_loader.with_module(
-            crate::JS_EXPORT_MODULE_NAME,
-            crate::js_export_module().to_string(),
-        );
-    }
-    for (name, get_module) in crate::JS_ADDITIONAL_MODULES.iter() {
-        if is_reserved_embedded_module_name(name) {
-            continue;
-        }
-        virtual_builtin_loader =
-            virtual_builtin_loader.with_module(name.to_string(), (get_module)());
-    }
-
     let loader = (
         (
             MockModuleLoader,
-            virtual_builtin_loader,
+            VirtualBuiltinModuleLoader,
             crate::modules::module_loader(),
             crate::builtin::module_loader(),
             LoaderCjsFacadeLoader(loader_cjs_facades.clone()),
